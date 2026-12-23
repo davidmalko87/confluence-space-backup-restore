@@ -10,7 +10,9 @@ The backup and the restore now run in the test suite against a fake Confluence,
 end to end. That turned up the bugs below.
 
 **If you restored a space with an earlier version, check its restricted pages:**
-they may be open to everyone who can see the space.
+they may be open to everyone who can see the space. Running the same restore again
+from the same backup folder limits them. Blog posts have to be checked by hand,
+because earlier versions didn't save their restrictions.
 
 ### Fixed
 - **Restricted pages came back open to everyone in the space.** Confluence
