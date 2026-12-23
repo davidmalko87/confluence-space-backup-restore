@@ -1,10 +1,16 @@
 # Tests for confluence_tool.utils
 import json
+import os
 
+import pytest
+
+from confluence_tool import utils
 from confluence_tool.utils import (
     StreamingJsonArray,
     format_size,
+    load_json,
     sanitize_filename,
+    save_json,
     storage_to_text,
 )
 
@@ -58,3 +64,32 @@ def test_streaming_json_array_preserves_unicode(tmp_path):
     with StreamingJsonArray(str(path)) as out:
         out.append({"title": "Привіт ✓ café"})
     assert json.loads(path.read_text(encoding="utf-8"))[0]["title"] == "Привіт ✓ café"
+
+
+def test_failed_write_keeps_the_old_file(tmp_path):
+    path = str(tmp_path / "state.json")
+    save_json({"a": 1}, path)
+    with pytest.raises(TypeError):
+        save_json({"a": 2, "b": object()}, path)
+    assert load_json(path) == {"a": 1}
+
+
+@pytest.mark.parametrize(("times", "works"), [(3, True), (1000, False)])
+def test_write_waits_for_a_locked_file(tmp_path, monkeypatch, times, works):
+    calls = []
+
+    def locked(src, dst, real=os.replace):
+        calls.append(dst)
+        if len(calls) <= times:
+            raise PermissionError(5, "Access is denied", dst)
+        real(src, dst)
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    monkeypatch.setattr(utils.os, "replace", locked)
+    path = str(tmp_path / "state.json")
+    if works:
+        save_json([1], path)
+        assert load_json(path) == [1]
+    else:
+        with pytest.raises(PermissionError):
+            save_json([1], path)

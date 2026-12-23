@@ -42,6 +42,8 @@ class BackupManager:
         self.client = client
         self.config = config
         self._counts: dict[str, int] = {}
+        # What could not be read; makes the manifest say "complete": false.
+        self._not_read: list[str] = []
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -61,6 +63,7 @@ class BackupManager:
         os.makedirs(backup_dir, exist_ok=True)
         logger.info("Backing up space '%s' (id=%s) -> %s", space_key, space_id, backup_dir)
         self._counts = {}
+        self._not_read = []
 
         # Lightweight references reused by dependent phases (kept in RAM).
         page_refs = self._backup_pages(space_id, backup_dir)
@@ -78,7 +81,7 @@ class BackupManager:
         self._backup_labels(space_id, page_refs, blog_refs, backup_dir)
         self._backup_properties(space_id, page_refs, blog_refs, backup_dir)
         if self.config.include_restrictions:
-            self._backup_restrictions(page_refs, backup_dir)
+            self._backup_restrictions(page_refs, blog_refs, backup_dir)
         if self.config.include_versions:
             self._backup_versions(page_refs, backup_dir)
 
@@ -217,7 +220,7 @@ class BackupManager:
         for url in candidates:
             if self.client.download_file(url, dest):
                 return True
-        logger.warning("Could not download attachment %s on content %s", att_id, content_id)
+        self._record_gap(f"file of attachment {att_id} on content {content_id}")
         return False
 
     # ------------------------------------------------------------------
@@ -280,7 +283,7 @@ class BackupManager:
                     out.append({"contentType": "space", "contentId": space_id,
                                 "labels": space_labels})
             except ConfluenceApiError as exc:
-                logger.warning("Could not read space labels: %s", exc)
+                self._record_gap("space labels", exc)
             for content_type, refs in (("pages", page_refs), ("blogposts", blog_refs)):
                 for ref in refs:
                     cid = ref["id"]
@@ -303,7 +306,7 @@ class BackupManager:
             space_props = self.client.paginate(f"/api/v2/spaces/{space_id}/properties")
             save_json(space_props, os.path.join(prop_dir, "space_properties.json"))
         except ConfluenceApiError as exc:
-            logger.warning("Could not read space properties: %s", exc)
+            self._record_gap("space properties", exc)
 
         path = os.path.join(prop_dir, "content_properties.json")
         with StreamingJsonArray(path) as out:
@@ -317,22 +320,26 @@ class BackupManager:
             self._counts["property_sets"] = out.count
 
     def _backup_restrictions(
-        self, page_refs: list[dict[str, Any]], backup_dir: str
+        self,
+        page_refs: list[dict[str, Any]],
+        blog_refs: list[dict[str, Any]],
+        backup_dir: str,
     ) -> None:
-        """Stream per-page restrictions (v1 — no v2 endpoint exists)."""
+        """Stream the restrictions of pages and blog posts (v1)."""
         path = os.path.join(backup_dir, "restrictions.json")
         with StreamingJsonArray(path) as out:
-            for ref in page_refs:
-                cid = ref["id"]
-                try:
-                    data = self.client.get(
-                        f"/rest/api/content/{cid}/restriction/byOperation"
-                    )
-                except ConfluenceApiError as exc:
-                    logger.warning("Restrictions read failed for page %s: %s", cid, exc)
-                    continue
-                if data:
-                    out.append({"contentId": cid, "restrictions": data})
+            for content_type, refs in (("pages", page_refs), ("blogposts", blog_refs)):
+                for ref in refs:
+                    cid = ref["id"]
+                    api_path = f"/rest/api/content/{cid}/restriction/byOperation"
+                    try:
+                        data = self.client.get(api_path)
+                    except ConfluenceApiError as exc:
+                        self._record_gap(api_path, exc)
+                        continue
+                    if data:
+                        out.append({"contentId": cid, "contentType": content_type,
+                                    "restrictions": data})
             self._counts["restriction_sets"] = out.count
 
     def _backup_versions(
@@ -379,9 +386,16 @@ class BackupManager:
             source_site_slug=self.config.site_slug,
             counts=self._counts,
             native_export=native_info,
+            not_read=self._not_read,
         )
         manifest.write(man, Path(backup_dir))
-        logger.info("Wrote manifest.json (backup marked complete)")
+        if self._not_read:
+            logger.warning(
+                "Backup marked INCOMPLETE: %d item(s) could not be read (listed in "
+                "manifest.json under not_read). Run the backup again.", len(self._not_read),
+            )
+        else:
+            logger.info("Wrote manifest.json (backup marked complete)")
 
     def _print_summary(self, space_key: str, backup_dir: str) -> None:
         size = format_size(dir_size_bytes(backup_dir))
@@ -395,15 +409,20 @@ class BackupManager:
     # ------------------------------------------------------------------
 
     def _safe_iter(self, path: str, params: dict | None = None) -> Iterable[dict]:
-        """Paginate an endpoint, downgrading per-content errors to warnings.
+        """Paginate an endpoint, noting an error as a gap in the backup.
 
         A single page's missing/forbidden sub-resource must not abort the whole
-        space backup, so 4xx errors here are logged and skipped.
+        space backup, so the error is recorded and the item skipped.
         """
         try:
             yield from self.client.paginate_iter(path, params=params)
         except ConfluenceApiError as exc:
-            logger.warning("Read failed for %s: %s", path, exc)
+            self._record_gap(path, exc)
+
+    def _record_gap(self, what: str, exc: ConfluenceApiError | None = None) -> None:
+        """Remember something that could not be read, so the manifest can say so."""
+        logger.warning("Could not read %s%s", what, f": {exc}" if exc else "")
+        self._not_read.append(what)
 
     def _tick(self, phase: str, count: int) -> None:
         """Log progress every 100 items so long phases show signs of life."""
@@ -430,6 +449,7 @@ def list_backups(backup_root: str) -> list[dict[str, Any]]:
             "name": d.name,
             "space_key": (man or {}).get("space_key", "?"),
             "created": (man or {}).get("created_utc", ""),
+            "finished": man is not None,
             "complete": bool(man and man.get("complete")),
             "size": dir_size_bytes(str(d)),
         })
@@ -437,12 +457,16 @@ def list_backups(backup_root: str) -> list[dict[str, Any]]:
 
 
 def cleanup_incomplete(backup_root: str) -> list[str]:
-    """Delete backup directories that lack a complete manifest. Returns removed."""
+    """Delete the directories of interrupted backups. Returns removed.
+
+    Those have no readable manifest. A finished backup with gaps is kept: it
+    may be the only copy of everything else.
+    """
     from confluence_tool.utils import force_rmtree
 
     removed: list[str] = []
     for entry in list_backups(backup_root):
-        if not entry["complete"]:
+        if not entry["finished"]:
             force_rmtree(entry["dir"])
             removed.append(entry["dir"])
     return removed

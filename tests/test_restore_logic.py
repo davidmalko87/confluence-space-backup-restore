@@ -1,5 +1,5 @@
 # Tests for pure restore logic (no network)
-from confluence_tool.restore import RestoreManager, _restriction_payload
+from confluence_tool.restore import RestoreManager, _allowed, _restriction_payload
 
 
 def test_creation_order_parent_before_child():
@@ -22,23 +22,29 @@ def test_creation_order_orphan_parent_treated_as_root():
     assert order == ["10"]
 
 
-def test_restriction_payload_extracts_users_and_groups():
+def test_allowed_extracts_users_and_groups():
     by_op = {
         "read": {"restrictions": {"user": {"results": [{"accountId": "abc"}]},
                                   "group": {"results": []}}},
         "update": {"restrictions": {"user": {"results": []},
                                     "group": {"results": [{"name": "devs"}]}}},
     }
-    payload = _restriction_payload(by_op)
-    ops = {p["operation"] for p in payload}
-    assert ops == {"read", "update"}
-    read = next(p for p in payload if p["operation"] == "read")
-    assert read["restrictions"]["user"] == [{"type": "known", "accountId": "abc"}]
+    assert _allowed(by_op) == {"read": ({"abc"}, set()), "update": (set(), {"devs"})}
 
 
-def test_restriction_payload_empty():
-    assert _restriction_payload({}) == []
-    assert _restriction_payload({"read": {"restrictions": {}}}) == []
+def test_allowed_is_empty_for_open_content():
+    assert _allowed({}) == {}
+    assert _allowed({"read": {"restrictions": {}}}) == {}
+
+
+def test_restriction_payload_adds_the_sender_and_lets_editors_view():
+    payload = _restriction_payload({"read": ({"abc"}, set()), "update": (set(), {"g1"})}, "me")
+    known = [{"type": "known", "accountId": u} for u in ("abc", "me")]
+    group = [{"type": "group", "id": "g1"}]
+    assert payload == [
+        {"operation": "read", "restrictions": {"user": known, "group": group}},
+        {"operation": "update", "restrictions": {"user": known[1:], "group": group}},
+    ]
 
 
 def test_created_at_prefers_top_level():

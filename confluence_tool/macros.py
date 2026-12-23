@@ -121,7 +121,10 @@ def remap_adf(adf: str, id_map: dict[str, str]) -> tuple[str, set[str]]:
             return [_walk(item) for item in node]
         return node
 
-    return json.dumps(_walk(doc), ensure_ascii=False), unmapped
+    new_doc = _walk(doc)
+    # Same content, same text: dumping it again would change the spacing and
+    # make every page look rewritten.
+    return (adf if new_doc == doc else json.dumps(new_doc, ensure_ascii=False)), unmapped
 
 
 def remap_body(

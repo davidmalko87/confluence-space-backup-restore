@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-23
+
+The backup and the restore now run in the test suite against a fake Confluence,
+end to end. That turned up the bugs below.
+
+**If you restored a space with an earlier version, check its restricted pages:**
+they may be open to everyone who can see the space.
+
+### Fixed
+- **Restricted pages came back open to everyone in the space.** Confluence
+  refuses a restriction that doesn't name the API user, names somebody unknown or
+  gives a group without its id. The restore logged that and went on. It now adds
+  the API user, looks groups up by name and leaves unknown names out. If
+  Confluence still refuses, the page is limited to the API user and reported.
+  Restrictions are also set right after each page is created; they used to come
+  last, hours later in a big space.
+- **Restrictions of blog posts were not backed up**, so they came back open.
+- **A second restore run did not finish the job.** If a page could not be created
+  at first, its comments, labels, properties, restrictions and links were skipped,
+  the phases were recorded as complete, and its child pages ended up under the
+  homepage. When a later run created the page, all of that stayed missing. Now
+  only finished items are recorded and a page waits for its parent, so running
+  the restore again also fills gaps that 1.0.2 left behind (pages that 1.0.2 put
+  under the homepage stay there).
+- **Restore and backup reported success after failures.** A restore now lists what
+  is missing and exits with 1. A backup that could not read something says
+  `"complete": false`, lists it under `not_read` in `manifest.json` and exits with
+  1, and `--validate` reports it.
+- **Restoring one backup into a second space** either did nothing and reported
+  success, or wrote into an existing space without `--overwrite`, because the
+  state of the first restore was still in the folder. The restore now stops and
+  says which files to move.
+- **Damaged state or backup files were taken for empty ones**, which restored
+  everything a second time or left it out. State files are now replaced in one
+  step, and a damaged file stops the restore.
+- **A page was lost for good if the connection dropped while it was being
+  created**: every later run was refused because the title existed. The restore now
+  recognises such a page by its attribution note and goes on with it.
+- **Pages came back empty** if `BODY_FORMAT` had changed since the backup.
+- Links in comments still pointed to the old pages.
+- A page edited after the restore was overwritten if a second run had to correct
+  its links.
+- A lost connection ended the restore with a traceback. It now stops with a
+  message, and a second run goes on from there.
+- A failed user lookup was remembered as the user's name.
+- One space that can't be read no longer stops the backup of the others.
+- Lists were cut short if Confluence sent an empty page of results before the end.
+- *Inspect backup details* in the menu crashed with a `TypeError`.
+- `python main.py` always exited with 0.
+
+### Changed
+- *Cleanup incomplete backups* only deletes interrupted backups. A finished backup
+  with gaps is kept, since it may be the only copy of everything else.
+
 ## [1.0.2] - 2026-10-18
 
 ### Changed

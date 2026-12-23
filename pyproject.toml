@@ -34,7 +34,7 @@ dev = ["pytest>=7.0", "ruff"]
 [project.urls]
 Homepage = "https://github.com/davidmalko87/confluence-space-backup-restore"
 Repository = "https://github.com/davidmalko87/confluence-space-backup-restore"
-Changelog = "https://github.com/davidmalko87/confluence-space-backup-restore/blob/master/CHANGELOG.md"
+Changelog = "https://github.com/davidmalko87/confluence-space-backup-restore/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/davidmalko87/confluence-space-backup-restore/issues"
 
 [project.scripts]

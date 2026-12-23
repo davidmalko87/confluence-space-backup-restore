@@ -117,11 +117,11 @@ class ConfluenceClient:
             for item in items:
                 yield item
 
+            # Only a missing cursor ends the list: a page of results can be
+            # empty and still point to more. A repeated cursor would loop.
             next_href = (data.get("_links") or {}).get("next")
-            if not next_href or not items:
-                break
-            cursor = _extract_query_param(next_href, "cursor")
-            if not cursor:
+            cursor = _extract_query_param(next_href, "cursor") if next_href else None
+            if not cursor or cursor == query.get("cursor"):
                 break
             query["cursor"] = cursor
 

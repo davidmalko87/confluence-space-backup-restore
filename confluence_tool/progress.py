@@ -7,9 +7,9 @@
 can resume without duplicating work.
 
 It maintains, in the backup directory:
-- id_maps.json        : old->new ID maps per kind (pages, blogposts, comments)
-- restore_progress.json : completed phases and per-phase done items
-- user_cache.json     : email/accountId resolution cache
+- id_maps.json        : old->new ID maps per kind (pages, blogposts)
+- restore_progress.json : the target space and the finished items per phase
+- user_cache.json     : accountId -> display name cache
 
 State is written immediately after every change, so a crash loses at most the
 in-flight item. In dry-run mode nothing is written to disk.
@@ -22,6 +22,10 @@ from typing import Any
 from confluence_tool.utils import load_json, save_json
 
 logger = logging.getLogger("confluence_tool")
+
+
+class RestoreError(Exception):
+    """A restore can't start or go on; the message tells the user why."""
 
 
 class ProgressTracker:
@@ -39,9 +43,28 @@ class ProgressTracker:
             self._progress: dict[str, Any] = {}
             self._user_cache: dict[str, str | None] = {}
         else:
-            self._id_maps = self._load_or_empty(self._id_maps_path)
-            self._progress = self._load_or_empty(self._progress_path)
+            self._id_maps = self._load_state(self._id_maps_path)
+            self._progress = self._load_state(self._progress_path)
             self._user_cache = self._load_or_empty(self._user_cache_path)
+        # The same items as sets: a second run looks up every single one.
+        self._done = {
+            phase: set(items) for phase, items in self._progress.get("items", {}).items()
+        }
+
+    # ------------------------------------------------------------------
+    # Target space
+    # ------------------------------------------------------------------
+
+    @property
+    def target_space_id(self) -> str | None:
+        """Id of the space this state belongs to (not recorded before 1.0.3)."""
+        return self._progress.get("target_space_id")
+
+    def set_target_space(self, space_id: str) -> None:
+        """Record the space that is being restored into and persist."""
+        if self.target_space_id != space_id:
+            self._progress["target_space_id"] = space_id
+            self._save_progress()
 
     # ------------------------------------------------------------------
     # ID maps (old content ID -> new content ID), keyed by kind
@@ -73,50 +96,38 @@ class ProgressTracker:
         return merged
 
     # ------------------------------------------------------------------
-    # Phase tracking
-    # ------------------------------------------------------------------
-
-    def mark_phase_complete(self, phase: str) -> None:
-        """Mark a restore phase as fully complete and persist."""
-        phases = self._progress.setdefault("completed_phases", [])
-        if phase not in phases:
-            phases.append(phase)
-            self._save_progress()
-        logger.info("Phase '%s' marked complete", phase)
-
-    def is_phase_complete(self, phase: str) -> bool:
-        """True if a phase was already completed in a prior run."""
-        return phase in self._progress.get("completed_phases", [])
-
-    # ------------------------------------------------------------------
     # Per-item tracking within a phase
+    #
+    # Only items are recorded, never "this phase is complete": versions before
+    # 1.0.3 did that, and then skipped the labels, comments and restrictions of
+    # a page that could only be created by a later run.
     # ------------------------------------------------------------------
 
     def mark_item_done(self, phase: str, item_id: str) -> None:
         """Mark a specific item within a phase as done and persist."""
+        if self.is_item_done(phase, item_id):
+            return
+        self._done.setdefault(phase, set()).add(str(item_id))
         items = self._progress.setdefault("items", {})
-        phase_items = items.setdefault(phase, [])
-        if str(item_id) not in phase_items:
-            phase_items.append(str(item_id))
-            self._save_progress()
+        items.setdefault(phase, []).append(str(item_id))
+        self._save_progress()
 
     def is_item_done(self, phase: str, item_id: str) -> bool:
         """True if a specific item was already processed in this phase."""
-        items = self._progress.get("items", {})
-        return str(item_id) in items.get(phase, [])
+        return str(item_id) in self._done.get(phase, ())
 
     # ------------------------------------------------------------------
-    # User cache (email/accountId -> resolved accountId)
+    # User cache (accountId -> display name)
     # ------------------------------------------------------------------
 
-    def cache_user(self, key: str, account_id: str | None) -> None:
-        """Cache a user lookup result (account_id may be None = not found)."""
-        self._user_cache[key] = account_id
+    def cache_user(self, key: str, name: str | None) -> None:
+        """Cache a user lookup result (name may be None = not found)."""
+        self._user_cache[key] = name
         if not self._dry_run:
             save_json(self._user_cache, self._user_cache_path)
 
     def get_cached_user(self, key: str) -> tuple[bool, str | None]:
-        """Return (found, account_id). found is True even when account_id is None."""
+        """Return (found, name). found is True even when name is None."""
         if key in self._user_cache:
             return True, self._user_cache[key]
         return False, None
@@ -128,6 +139,24 @@ class ProgressTracker:
     def _save_progress(self) -> None:
         if not self._dry_run:
             save_json(self._progress, self._progress_path)
+
+    @staticmethod
+    def _load_state(path: str) -> dict:
+        """Load a state file, or return an empty dict if there is none yet.
+
+        A damaged file stops the restore: starting over without it would fail
+        on every existing page title and create every comment a second time.
+        """
+        if not os.path.exists(path):
+            return {}
+        try:
+            return load_json(path)
+        except ValueError as exc:
+            raise RestoreError(
+                f"{path} is damaged ({exc}). It records what was already restored, so the "
+                "restore can't go on without it. Put back an intact copy of the file. Delete "
+                "it only to start over in a new space."
+            ) from exc
 
     @staticmethod
     def _load_or_empty(path: str) -> dict:

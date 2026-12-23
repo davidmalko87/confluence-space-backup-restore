@@ -6,7 +6,8 @@
 """Entry point. With no actionable flags it launches the interactive menu;
 with flags it runs non-interactively for automation/CI.
 
-Exit codes:  0 = success · 1 = failure · 2 = bad/insufficient arguments.
+Exit codes:  0 = success · 1 = failure, or a backup or restore with something
+missing · 2 = bad/insufficient arguments.
 """
 
 import argparse
@@ -14,7 +15,7 @@ import sys
 from pathlib import Path
 
 from confluence_tool import __version__
-from confluence_tool.api_client import ConfluenceClient
+from confluence_tool.api_client import ConfluenceApiError, ConfluenceClient
 from confluence_tool.auth import build_session
 from confluence_tool.config import ConfluenceConfig, load_config
 from confluence_tool.utils import setup_logging
@@ -113,12 +114,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # Actions that need a connection.
     if args.backup:
+        from confluence_tool import manifest
         from confluence_tool.backup import BackupManager
         client = build_client(config)
         manager = BackupManager(client, config)
         ok_all = True
         for key in [k.strip() for k in args.backup.split(",") if k.strip()]:
-            if manager.backup_space(key) is None:
+            try:
+                backup_dir = manager.backup_space(key)
+            except ConfluenceApiError as exc:
+                logger.error("Backup of '%s' failed: %s", key, exc)
+                backup_dir = None
+            if backup_dir is None or not manifest.is_complete(Path(backup_dir)):
                 ok_all = False
         return 0 if ok_all else 1
 

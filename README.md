@@ -33,18 +33,18 @@ So an **automated, verifiable** backup *and restore* must be built on the REST A
 | Feature | Description |
 |---|---|
 | **Space backup** | Current pages (storage format) + hierarchy, blog posts, attachments, footer/inline comments, labels, content & space properties, restrictions, permissions — what is *not* captured is listed under [Known Limitations](#%EF%B8%8F-known-limitations) |
-| **9-phase restore** | Space → pages (parent-first) → blog posts → macro/ID remap → attachments → comments → labels → properties → restrictions |
+| **8-phase restore** | Space → pages (parent-first) → blog posts → macro/ID remap → attachments → comments → labels → properties; a private page is limited right after it is created |
 | **Two-pass ID remap** | Rewrites `ri:content-id` references after new page IDs are minted, so include/excerpt/pagetree macros don't break |
-| **New-space default** | Restore creates a **new** space; refuses an existing key without `--overwrite` + typed confirmation (one caveat: see [Restore Safety](#%EF%B8%8F-restore-safety)) |
+| **New-space default** | Restore creates a **new** space; refuses an existing key without `--overwrite` + typed confirmation (see [Restore Safety](#%EF%B8%8F-restore-safety)) |
 | **Homepage adoption** | Reuses the space's auto-created homepage instead of leaving a duplicate |
 | **Multi-space** | Back up several spaces in a single run |
-| **Resumable restore** | Re-run an interrupted restore — completed phases and items are skipped (limits: see [Restore Phases](#-restore-phases)). Backups are not resumable: each run writes a new folder, so re-run an interrupted backup from scratch |
+| **Resumable restore** | Re-run an interrupted or incomplete restore — finished items are skipped, missing ones are tried again (see [Restore Phases](#-restore-phases)). Backups are not resumable: each run writes a new folder, so re-run an interrupted backup from scratch |
 | **Memory-efficient backup** | Pages/comments/attachments stream to disk during backup — large spaces won't OOM a small host. Restore, CSV export and inspection load each JSON file (including all page bodies) into memory |
 | **Dry-run mode** | Preview every restore action without making changes |
 | **Rate-limit aware** | Exponential backoff with `429 / Retry-After` detection |
 | **CSV export** | Export space content to CSV for reporting and sharing |
-| **Backup inspection** | Content-type breakdown, page-status counts, disk size (menu option 6 — crashes with a `TypeError` in 1.0.2, a known bug) |
-| **Integrity validation** | sha256 manifest verification of every backed-up file (it cannot detect content that failed to download — see [Known Limitations](#%EF%B8%8F-known-limitations)) |
+| **Backup inspection** | Content-type breakdown, page-status counts, disk size (menu option 6) |
+| **Integrity validation** | sha256 manifest verification of every backed-up file, plus the list of what could not be read during the backup |
 | **Connection test** | Pre-flight: authentication + space listing |
 | **Interactive menu + CLI** | Guided workflow, or `--backup` / `--restore` / `--export-csv` flags for scripts and cron |
 | **Native XML export** | Optional best-effort high-fidelity ZIP for manual UI import (`--native-export`) |
@@ -116,11 +116,11 @@ confluence-backup                 # interactive menu
 confluence-backup --version       # print the installed version
 ```
 
-From a clone, use `python main.py` in place of `confluence-backup` — the flags are identical (exit codes are not, see below).
+From a clone, use `python main.py` in place of `confluence-backup` — the flags and exit codes are identical.
 
 ```
 ==============================================================
-  Confluence Space Backup & Restore  v1.0.2
+  Confluence Space Backup & Restore  v1.0.3
 ==============================================================
   Site: https://your-domain.atlassian.net   Auth: API token   Backups: ./backups
 --------------------------------------------------------------
@@ -181,12 +181,12 @@ confluence-backup --env ~/.config/confluence-backup/.env --list      # use a .en
 | `--overwrite` | Allow restoring into an existing space; asks you to type the key when run in a terminal, auto-confirms otherwise |
 | `--dry-run` | Restore: preview every action without writing anything |
 | `--list` | List backups in `BACKUP_ROOT` and exit |
-| `--validate DIR` | Verify a backup's manifest (sha256 + sizes) and exit |
+| `--validate DIR` | Verify a backup's files (sha256 + sizes), list what the backup could not read, and exit |
 | `--export-csv DIR` | Write pages/blogposts/comments/attachments CSVs to `DIR/csv_export/` |
 
 Use one action per run: if several are given, only the first of `--list`, `--validate`, `--export-csv`, `--backup`, `--restore` runs and the rest are ignored.
 
-Exit codes (`confluence-backup`): `0` success · `1` failure · `2` bad/insufficient arguments. Known gaps in 1.0.2: a restore that leaves failed items and a backup whose attachment downloads or reads failed both exit `0` (check the log for warnings such as `had N failure(s)` or `Could not download attachment`), and `python main.py` discards the result code, so a backup, restore or `--validate` that reports failure still exits `0` — for scripts and cron use `confluence-backup` (in a clone: `pip install -e .`).
+Exit codes: `0` success · `1` failure, or a backup or restore with something missing (the last lines of the output say what) · `2` bad/insufficient arguments. Versions before 1.0.3 exited with `0` when items were missing.
 
 ---
 
@@ -203,31 +203,30 @@ Exit codes (`confluence-backup`): `0` success · `1` failure · `2` bad/insuffic
 | `comments/inline.json` | Top-level inline comments on pages (metadata; see limitations) |
 | `labels.json` | Page, blog, and space labels |
 | `properties/*.json` | Content properties + space properties |
-| `restrictions.json` | Per-page restrictions (v1) |
+| `restrictions.json` | Who may view and edit each page and blog post (v1) |
 | `permissions.json` | Space permissions |
 | `versions/<pageId>.json` | Optional page version-metadata sidecar |
 | `native/<KEY>_native.xml.zip` | Optional native XML export |
-| `manifest.json` | File index + sha256 + `"complete": true` — written when the run finishes; presence marks the backup complete (failed downloads/reads are only logged, see [Known Limitations](#%EF%B8%8F-known-limitations)) |
+| `manifest.json` | File index + sha256, written when the run finishes. `complete` is `true` only if everything could be read; otherwise `not_read` lists the gaps. No `manifest.json` means that the backup was interrupted |
 
 ---
 
 ## 🔄 Restore Phases
 
-Progress is saved in `restore_progress.json`, so an interrupted restore can be re-run: completed phases and items are skipped. Pages, blog posts, attachments and comments are marked complete only when they finish with zero failures. Remap, labels, properties and restrictions never count failures, and comments on content that was not created are skipped rather than counted — so these phases can be marked complete with items missing. If a page fails to create, a re-run creates it but does not remap its body or add its comments, labels, properties or restrictions, and its child pages (already created without a parent) stay under the space homepage.
+Every finished item is recorded, so the same command can be run again after an interruption or a failure: it skips what is done and adds what is missing, including the comments, labels, files and restrictions of a page that could not be created before. A page waits until its parent page exists. At the end the tool lists what is still missing and exits with `1`. A second run also fills gaps that versions before 1.0.3 left behind.
 
 | # | Phase | What happens | Endpoint |
 |---|---|---|---|
 | 1 | Space | Create the target space (new key by default) | `POST /rest/api/space` |
-| 2 | Pages | Create parent-before-child; record old→new ID map | `POST /wiki/api/v2/pages` |
-| 3 | Blog posts | Create flat blog posts | `POST /wiki/api/v2/blogposts` |
+| 2 | Pages | Create parent-before-child; record old→new ID map; limit a private page before the next one is created | `POST /wiki/api/v2/pages`, `PUT /rest/api/content/{id}/restriction` |
+| 3 | Blog posts | Create flat blog posts; limit private ones the same way | `POST /wiki/api/v2/blogposts`, `PUT /rest/api/content/{id}/restriction` |
 | 4 | Remap | Rewrite `ri:content-id` + source-space `ri:space-key` references | `PUT /wiki/api/v2/pages` |
 | 5 | Attachments | Upload binaries (idempotent PUT) | `PUT /rest/api/content/{id}/child/attachment` |
 | 6 | Comments | Footer comments; author/date prepended as text | `POST /wiki/api/v2/footer-comments` |
 | 7 | Labels | Re-apply page/blog labels | `POST /rest/api/content/{id}/label` |
 | 8 | Properties | Recreate content & space properties | `POST /wiki/api/v2/{type}/{id}/properties` |
-| 9 | Restrictions | Re-apply page restrictions (best-effort) | `PUT /rest/api/content/{id}/restriction` |
 
-Restore state is saved inside the backup directory: `restore_progress.json`, `id_maps.json` (old→new content IDs) and `user_cache.json` (author-name lookups). It is not tied to the target space key — see [Restore Safety](#%EF%B8%8F-restore-safety) before restoring the same backup a second time.
+Restore state is saved inside the backup directory: `restore_progress.json` (the target space and the finished items), `id_maps.json` (old→new content IDs) and `user_cache.json` (author names). It belongs to one target space — see [Restore Safety](#%EF%B8%8F-restore-safety) before restoring the same backup into a second one.
 
 ---
 
@@ -238,7 +237,7 @@ Most of these are **Confluence Cloud REST API constraints — not tool bugs**. T
 | Data | Status | Notes / degrades to |
 |---|---|---|
 | Page bodies (storage format) | ✅ Restored | round-trippable; an attribution paragraph is added at the top of each restored body |
-| Page hierarchy (parent/child) | ✅ Restored | rebuilt via `parentId`, parent-before-child. *(tool gap)* Top-level pages other than the homepage are nested under the new homepage, and children of a page that failed to create land under the homepage (see [Restore Phases](#-restore-phases)) |
+| Page hierarchy (parent/child) | ✅ Restored | rebuilt via `parentId`, parent-before-child. *(tool gap)* Top-level pages other than the homepage are nested under the new homepage |
 | Page links (same space) | ✅ Restored | Cloud stores links by **title**, which is preserved — they resolve natively in the new space, no remap needed |
 | Cross-space links to the source space | ✅ Restored | `ri:space-key` rewritten source→target in the remap pass; links to *other* spaces untouched |
 | Blog posts | ✅ Restored | flat |
@@ -246,12 +245,12 @@ Most of these are **Confluence Cloud REST API constraints — not tool bugs**. T
 | Footer comments | ✅ Restored | top-level comments; original author + date added as a note at the top of the comment |
 | Comment replies (footer + inline) | ❌ Not backed up *(tool gap)* | only top-level comments are read; replies are skipped |
 | Labels (page/blog) | ✅ Restored | v1 |
-| Page restrictions | ⚠️ Best-effort | identities must resolve in the target tenant |
-| Content / space properties | ⚠️ Best-effort | system-managed properties may reject writes |
+| Page and blog post restrictions | ✅ Restored | set right after each page is created. The API user is always added, because Confluence refuses a list without it. People and groups that don't exist on the target site are left out, with a warning; groups are matched by name. If Confluence refuses a list, the page is limited to the API user and reported as not restored |
+| Content / space properties | ⚠️ Best-effort | system-managed properties may reject writes; the number of refused ones is shown |
 | Inline comments | ❌ Backup only | text re-anchoring is unreliable via API; kept in backup. *(tool gap)* Pages only — inline comments on blog posts are not backed up |
 | Archived pages | ❌ Not backed up *(tool gap)* | backup reads current pages only |
 | Folders, whiteboards, databases, Smart Link embeds, app custom content | ❌ Not backed up *(tool gap)* | only pages and blog posts are read; a page inside a folder (or under any of these) is restored directly under the space homepage |
-| Failed attachment downloads / per-page reads during backup | ⚠️ Logged only *(tool gap)* | logged as warnings, but the backup is still marked complete, passes `--validate` and exits `0` — check the log |
+| Failed attachment downloads / per-page reads during backup | ⚠️ Reported | listed in `manifest.json` under `not_read`; the backup is marked incomplete, `--validate` fails and the exit code is `1` |
 | Space labels | ❌ Not restored | no API to set space-level labels |
 | Space permissions | ❌ Manual | cross-tenant identity remap; saved for review |
 | **Original author / creator** | ❌ Not settable | becomes the API user; original → attribution note at the top of the body (storage format) **+** `original_provenance` property |
@@ -265,7 +264,8 @@ Most of these are **Confluence Cloud REST API constraints — not tool bugs**. T
 ## 🛡️ Restore Safety
 
 - **Default: a NEW space is created.** The tool refuses to modify an existing space key.
-- **Restore state belongs to the backup directory, not to the target key.** Before restoring the same backup to a *different* key (for example the real restore after a `SCRATCH` test), delete `restore_progress.json` and `id_maps.json` from the backup directory. Otherwise 1.0.2 skips the space phase, including the existing-space check above: if the new key does not exist yet, the restore aborts with `Could not determine target space id`; if it does exist, the restore writes into that space without `--overwrite` and skips everything the earlier run already restored (after a finished run it reports success while restoring nothing).
+- **One backup directory keeps the state of one restore.** Before restoring the same backup into a *different* space (for example the real restore after a `SCRATCH` test), move `restore_progress.json` and `id_maps.json` out of the backup directory. Until then the tool refuses the second space and names both files. The same goes for a space that was deleted and created again.
+- **An interrupted restore goes on in the space it created**, without `--overwrite`. If somebody has edited a restored page in the meantime, a second run keeps their text and only corrects links in it.
 - **Touching an existing space requires `--overwrite` *and* typing the space key to confirm** (the menu always prompts; non-interactive CLI honors the flag). Even then, restore is **additive** — it deletes no pages — but the existing space's **homepage title and body are replaced** by the backup's homepage (the previous version stays in page history).
 - **Dry-run** (`--dry-run`) prints the full plan and writes nothing.
 - A **trashed (not-yet-purged) space key** is detected — restore stops and tells you to purge it (Settings → Data Management → Trashed Spaces) or pick another key.
@@ -286,15 +286,15 @@ With `NATIVE_EXPORT=true` / `--native-export`, each backup *also* attempts a nat
 - Gitignored by default — never commit: `backups/`, `*.log`, `csv_export/`, native `*.zip`/`*.xml`, and `.env`.
 - **Logs can leak content**: the DEBUG file log records truncated API response bodies (page text). Treat log files as sensitive.
 - Credentials live only in `.env` (gitignored). No site, space, email, or token is ever hardcoded.
-- **Keep `BACKUP_ROOT` for backups only.** Menu option 9 (*Cleanup incomplete backups*) deletes every subfolder of `BACKUP_ROOT` that has no complete `manifest.json` — without asking and without checking the folder name — including a backup another run is still writing.
+- **Keep `BACKUP_ROOT` for backups only.** Menu option 9 (*Cleanup incomplete backups*) deletes every subfolder of `BACKUP_ROOT` that has no readable `manifest.json` — without asking and without checking the folder name — including a backup another run is still writing. A finished backup with gaps is kept.
 
 ---
 
 ## ✅ Round-trip Verified
 
-The REST backup→restore round-trip has been **proven end-to-end against a live Confluence Cloud site**: a space was backed up, restored into a fresh space, and diffed via the API — **page count, hierarchy, and attachment bytes all matched**. A backup is only proven once it has been restored end-to-end and verified; structural checks alone are necessary but not sufficient.
+The REST backup→restore round-trip has been **proven end-to-end against a live Confluence Cloud site** with version 1.0.0: a space was backed up, restored into a fresh space, and diffed via the API — **page count, hierarchy, and attachment bytes all matched**. Since 1.0.3 the test suite repeats the round trip on every change, against a small fake server that follows Atlassian's documented rules; the fixes in 1.0.3 have not been run against a live site yet. A backup is only proven once it has been restored end-to-end and verified; structural checks alone are necessary but not sufficient.
 
-To prove it yourself on a non-prod site: `--backup SOURCE` → `--restore <dir> --target-key SCRATCH --dry-run` → `--restore <dir> --target-key SCRATCH`, then compare page count + hierarchy, bodies, attachment count + sizes, comments, and labels. Before restoring that backup anywhere else, reset its restore state (see [Restore Safety](#%EF%B8%8F-restore-safety)).
+To prove it yourself on a non-prod site: `--backup SOURCE` → `--restore <dir> --target-key SCRATCH --dry-run` → `--restore <dir> --target-key SCRATCH`, then compare page count + hierarchy, bodies, attachment count + sizes, comments, and labels. Before restoring that backup anywhere else, move its restore state away (see [Restore Safety](#%EF%B8%8F-restore-safety)).
 
 ---
 
@@ -316,17 +316,17 @@ confluence-space-backup-restore/
 │   ├── auth.py               # Session builder (API token / cookie auth)
 │   ├── api_client.py         # HTTP client with retry + rate-limit handling
 │   ├── backup.py             # BackupManager — per-space backup
-│   ├── restore.py            # RestoreManager — 9-phase restore
+│   ├── restore.py            # RestoreManager — 8-phase restore
 │   ├── macros.py             # Storage-format content-ID remapper
 │   ├── native_export.py      # Optional native XML export (best-effort)
 │   ├── manifest.py           # Manifest build/validate (sha256 + complete flag)
-│   ├── progress.py           # Resumability tracker (old→new ID maps, phases)
+│   ├── progress.py           # Resumability tracker (target space, old→new ID maps, finished items)
 │   ├── export.py             # CSV export and backup statistics
 │   ├── menu.py               # Interactive CLI menu
 │   ├── cli.py                # Console-script entry point (confluence-backup)
 │   └── utils.py              # Logging, JSON streaming I/O, utilities
 │
-├── tests/                    # Offline pytest suite
+├── tests/                    # Offline pytest suite; runs whole backups and restores against a fake Confluence
 ├── .github/workflows/        # ci.yml (ruff + pytest), publish.yml (PyPI on GitHub Release)
 │
 └── backups/                  # Default BACKUP_ROOT (gitignored)
@@ -357,11 +357,11 @@ All settings live in `.env` (see [Configure](#2-configure)); variables already e
 | `READ_TIMEOUT` | No | `30` | HTTP read timeout in seconds for API calls (`0` = none); attachment downloads use a fixed 600 s, uploads have no timeout |
 | `API_DELAY` | No | `0.2` | Seconds to wait between API calls |
 | `CHUNK_SIZE` | No | `8388608` | Bytes per chunk for streaming downloads |
-| `BODY_FORMAT` | No | `storage` | `storage` (recommended) or `atlas_doc_format`. Restore reads bodies in this format, so keep it the same as when the backup was taken (a mismatch restores empty pages) |
+| `BODY_FORMAT` | No | `storage` | Format for backups: `storage` (recommended) or `atlas_doc_format`. A restore uses the format the backup was made in |
 | `INCLUDE_ATTACHMENTS` | No | `true` | Download attachment binary files |
 | `INCLUDE_COMMENTS` | No | `true` | Back up footer + inline comments |
 | `INCLUDE_BLOGPOSTS` | No | `true` | Back up blog posts |
-| `INCLUDE_RESTRICTIONS` | No | `true` | Back up per-page restrictions |
+| `INCLUDE_RESTRICTIONS` | No | `true` | Back up the restrictions of pages and blog posts |
 | `INCLUDE_VERSIONS` | No | `false` | Save version-metadata sidecar (reference only) |
 | `NATIVE_EXPORT` | No | `false` | Also attempt a native XML export (best-effort) |
 | `NATIVE_EXPORT_TIMEOUT` | No | `1800` | Max seconds to wait for a native export |

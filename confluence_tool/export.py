@@ -11,6 +11,7 @@ import csv
 import logging
 import os
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from confluence_tool import manifest
@@ -142,7 +143,7 @@ def _write_attachments_csv(out_dir: str, backup_dir: str) -> int:
 
 def get_backup_statistics(backup_dir: str) -> dict[str, Any]:
     """Compute counts, page-status breakdown, and disk size for a backup."""
-    man = manifest.read(backup_dir) or {}
+    man = manifest.read(Path(backup_dir)) or {}
     pages = _load(backup_dir, "pages.json", [])
     status_breakdown = Counter(p.get("status", "unknown") for p in pages)
 

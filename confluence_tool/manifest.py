@@ -63,15 +63,21 @@ def build(
     source_site_slug: str = "",
     counts: dict[str, int] | None = None,
     native_export: dict[str, Any] | None = None,
+    not_read: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Construct a manifest describing a completed backup directory."""
+    """Construct a manifest describing a finished backup directory.
+
+    ``not_read`` lists what Confluence would not hand over. A backup with such
+    gaps is finished, but not complete.
+    """
     return {
         "schema": SCHEMA_VERSION,
         "tool_version": tool_version,
         "space_key": space_key,
         "source_site_slug": source_site_slug,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "complete": True,
+        "complete": not not_read,
+        "not_read": not_read or [],
         "counts": counts or {},
         "native_export": native_export or {"present": False},
         "files": _index_files(backup_dir),
@@ -115,6 +121,7 @@ def validate(backup_dir: Path) -> tuple[bool, list[str]]:
     issues: list[str] = []
     if not man.get("complete"):
         issues.append("manifest is marked incomplete")
+    issues.extend(f"not read during the backup: {what}" for what in man.get("not_read", []))
 
     for entry in man.get("files", []):
         rel = entry.get("path", "")

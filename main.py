@@ -14,7 +14,9 @@ Usage:
     python main.py --restore DIR --target-key NEW --dry-run
 """
 
+import sys
+
 from confluence_tool.cli import main
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

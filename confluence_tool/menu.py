@@ -104,7 +104,9 @@ def _menu_backup(config: ConfluenceConfig, client: ConfluenceClient | None) -> N
     for key in [k.strip() for k in raw.split(",") if k.strip()]:
         try:
             result = manager.backup_space(key)
-            if result:
+            if result and not manifest.is_complete(Path(result)):
+                warn(f"Backed up '{key}' with gaps (see above) -> {result}")
+            elif result:
                 ok(f"Backed up '{key}' -> {result}")
             else:
                 error(f"Backup failed for '{key}'.")
@@ -144,7 +146,7 @@ def _menu_restore(config: ConfluenceConfig, client: ConfluenceClient | None) -> 
     manager = RestoreManager(client, config, dry_run=dry)
     try:
         success = manager.restore(backup_dir, target_key, overwrite=overwrite)
-        ok("Restore finished.") if success else error("Restore failed (see log).")
+        ok("Restore finished.") if success else error("Not everything was restored (see above).")
     except ConfluenceApiError as exc:
         error(f"Restore error: {exc}")
     _pause()
