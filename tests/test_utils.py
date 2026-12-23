@@ -28,6 +28,14 @@ def test_sanitize_filename():
     assert sanitize_filename('a/b:c*?"<>|d') == "a_b_c______d"
     assert sanitize_filename("normal.txt") == "normal.txt"
     assert sanitize_filename(r"a\b") == "a_b"
+    assert sanitize_filename("a\tb.txt") == "a_b.txt"
+    assert sanitize_filename("ends with dots.. ") == "ends with dots"
+
+
+def test_long_filename_is_cut_but_keeps_its_extension():
+    assert sanitize_filename("x" * 300 + ".docx") == "x" * 100 + ".docx"
+    assert sanitize_filename("ї" * 300 + ".docx") == "ї" * 50 + ".docx"  # two bytes each
+    assert len(sanitize_filename("See p. 5 " + "x" * 300)) == 100
 
 
 def test_storage_to_text_strips_tags_and_entities():

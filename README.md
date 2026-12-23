@@ -198,7 +198,7 @@ Exit codes: `0` success · `1` failure, or a backup or restore with something mi
 | `pages.json` | Current pages with storage-format body (streamed); archived pages are not included |
 | `blogposts.json` | Blog posts (streamed) |
 | `attachments.json` | Attachment metadata index (streamed) |
-| `attachments/<id>/` | Attachment binary files, streamed to disk |
+| `attachments/<id>/` | Attachment binary files, streamed to disk as `<attachment id>_<name>`; characters that a disk refuses are replaced and long names are cut (the real name is in `attachments.json`) |
 | `comments/footer.json` | Top-level footer comments on pages and blog posts (replies are not included) |
 | `comments/inline.json` | Top-level inline comments on pages (metadata; see limitations) |
 | `labels.json` | Page, blog, and space labels |

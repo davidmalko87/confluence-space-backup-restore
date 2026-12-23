@@ -286,6 +286,27 @@ def test_lost_connection_ends_cleanly_and_can_be_resumed(
     assert_two_is_complete(busy)
 
 
+@pytest.mark.parametrize("title", ["tab\there.txt", "What?.txt", "Звіт " * 50 + ".docx"])
+def test_file_keeps_its_name_even_if_no_disk_could_store_it(
+    wiki: FakeConfluence, backup: Callable, restore: Callable, title: str,
+) -> None:
+    wiki.add_attachment(wiki.add_page("SRC", "One"), title, b"data")
+    assert restore(backup()) is True
+    [att] = wiki.titled("DST", "One")["attachments"]
+    assert (att["title"], wiki.files[att["id"]]) == (title, b"data")
+
+
+def test_file_that_an_older_version_saved_under_another_name_is_found(
+    wiki: FakeConfluence, backup: Callable, restore: Callable,
+) -> None:
+    wiki.add_attachment(wiki.add_page("SRC", "One"), "tab\there.txt", b"data")
+    folder = backup()
+    [file] = [path for path in Path(folder, "attachments").rglob("*") if path.is_file()]
+    file.rename(file.with_name(file.name.replace("_here", "\there")))
+    assert restore(folder) is True
+    assert wiki.titled("DST", "One")["attachments"]
+
+
 def test_file_that_breaks_the_connection_does_not_block_the_rest(
     busy: FakeConfluence, backup: Callable, restore: Callable,
 ) -> None:

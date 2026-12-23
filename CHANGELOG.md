@@ -42,6 +42,9 @@ they may be open to everyone who can see the space.
 - **A page was lost for good if the connection dropped while it was being
   created**: every later run was refused because the title existed. The restore now
   recognises such a page by its attribution note and goes on with it.
+- **Files with a very long name or a tab in it could not be saved**, the latter on
+  Windows only. The name on disk is now cleaned up and cut; the restored file has
+  its original name.
 - **Pages came back empty** if `BODY_FORMAT` had changed since the backup.
 - Links in comments still pointed to the old pages.
 - A page edited after the restore was overwritten if a second run had to correct

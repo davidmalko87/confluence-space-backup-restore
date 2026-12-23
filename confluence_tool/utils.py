@@ -80,8 +80,18 @@ def setup_logging(log_dir: str = ".", name: str = LOGGER_NAME) -> logging.Logger
 # ----------------------------------------------------------------------
 
 def sanitize_filename(name: str) -> str:
-    """Strip characters illegal in Windows/Linux filenames."""
-    return re.sub(r'[\\/:*?"<>|]', "_", name)
+    """Turn a name into one that Windows, macOS and Linux can store.
+
+    Windows also refuses control characters, such as a tab, and drops dots and
+    spaces at the end. Long names are cut: Linux allows 255 bytes, about 125
+    Cyrillic letters, and Windows by default 260 characters for the whole path.
+    """
+    name = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", name)
+    stem, ext = os.path.splitext(name)
+    if len(ext) > 10:  # a dot in the middle of a sentence, not an extension
+        stem, ext = name, ""
+    stem = stem.encode(errors="ignore")[:100].decode(errors="ignore")
+    return f"{stem}{ext}".rstrip(". ")
 
 
 def utc_now_iso() -> str:

@@ -46,7 +46,7 @@ from confluence_tool.api_client import ConfluenceApiError, ConfluenceClient
 from confluence_tool.config import ConfluenceConfig
 from confluence_tool.macros import remap_body, scan_id_macros
 from confluence_tool.progress import ProgressTracker, RestoreError
-from confluence_tool.utils import load_json, sanitize_filename
+from confluence_tool.utils import load_json
 
 logger = logging.getLogger("confluence_tool")
 
@@ -594,9 +594,11 @@ class RestoreManager:
                 failures += 1
                 continue
             filename = att.get("title") or f"{att_id}.bin"
-            local = att_root / old_cid / f"{att_id}_{sanitize_filename(filename)}"
-            if not local.exists():
-                logger.warning("Attachment binary missing on disk: %s", local)
+            # Only the id is reliable: the name on disk may be cleaned up or cut.
+            local = next((att_root / old_cid).glob(f"{att_id}_*"), None)
+            if local is None:
+                logger.warning("Attachment '%s' (%s) of %s %s is missing in the backup",
+                               filename, att_id, kind[:-1], old_cid)
                 failures += 1
                 continue
             if self.dry_run:
