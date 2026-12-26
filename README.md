@@ -120,7 +120,7 @@ From a clone, use `python main.py` in place of `confluence-backup` — the flags
 
 ```
 ==============================================================
-  Confluence Space Backup & Restore  v1.0.3
+  Confluence Space Backup & Restore  v1.0.4
 ==============================================================
   Site: https://your-domain.atlassian.net   Auth: API token   Backups: ./backups
 --------------------------------------------------------------
@@ -179,14 +179,14 @@ confluence-backup --env ~/.config/confluence-backup/.env --list      # use a .en
 | `--target-key KEY` | Target space key — a new space unless `--overwrite` is given |
 | `--target-name NAME` | Name for the new target space (default: the source space name) |
 | `--overwrite` | Allow restoring into an existing space; asks you to type the key when run in a terminal, auto-confirms otherwise |
-| `--dry-run` | Restore: preview every action without writing anything |
+| `--dry-run` | Restore: preview every action without writing anything. It also reads every attachment to check it. The exit code is `1` if the preview finds something that a restore would leave out. What only Confluence refuses, such as a title that exists already, shows up in the real restore |
 | `--list` | List backups in `BACKUP_ROOT` and exit |
 | `--validate DIR` | Check a backup's files (sha256 + sizes, readable JSON, no attachment missing), list what the backup could not read, and exit |
 | `--export-csv DIR` | Write pages/blogposts/comments/attachments CSVs to `DIR/csv_export/`; stops with an error if `DIR` is no finished backup or a file in it is damaged or missing |
 
 Use one action per run: if several are given, only the first of `--list`, `--validate`, `--export-csv`, `--backup`, `--restore` runs and the rest are ignored.
 
-Exit codes: `0` success · `1` failure, or a backup or restore with something missing (the last lines of the output say what) · `2` bad/insufficient arguments. Versions before 1.0.3 exited with `0` when items were missing.
+Exit codes: `0` success · `1` failure, or a backup or restore with something missing (the last lines of the output say what) · `2` bad/insufficient arguments. Versions before 1.0.3 exited with `0` when items were missing, and 1.0.3 still could after the restore of a backup with gaps.
 
 ---
 
@@ -215,7 +215,7 @@ Exit codes: `0` success · `1` failure, or a backup or restore with something mi
 
 ## 🔄 Restore Phases
 
-Every finished item is recorded, so the same command can be run again after an interruption or a failure: it skips what is done and adds what is missing, including the comments, labels, files and restrictions of a page that could not be created before. A page waits until its parent page exists, and a comment until the page it links to by id exists. At the end the tool lists what is still missing and exits with `1`. A second run also fills gaps that versions before 1.0.3 left behind.
+Every finished item is recorded, so the same command can be run again after an interruption or a failure: it skips what is done and adds what is missing, including the comments, labels, files and restrictions of a page that could not be created before. A page waits until its parent page exists, and a comment until the page it links to by id exists. At the end the tool lists what is still missing and exits with `1`. What the backup itself lacks (`not_read` in its `manifest.json`) is listed separately, because only a new backup can bring that, not another run. A second run also fills gaps that versions before 1.0.3 left behind.
 
 This also covers a connection that breaks in the middle of a request: a page or space that was created without an answer is found and used, and before a comment is sent again, the tool looks whether it has arrived. If a proxy answers in place of Confluence (its sign-in page has the status of a success), the restore stops, and the next run goes on.
 
@@ -225,7 +225,7 @@ This also covers a connection that breaks in the middle of a request: a page or 
 | 2 | Pages | Create parent-before-child; record old→new ID map; limit a private page before the next one is created | `POST /wiki/api/v2/pages`, `PUT /rest/api/content/{id}/restriction` |
 | 3 | Blog posts | Create flat blog posts; limit private ones the same way | `POST /wiki/api/v2/blogposts`, `PUT /rest/api/content/{id}/restriction` |
 | 4 | Remap | Rewrite `ri:content-id` + source-space `ri:space-key` references and the addresses of pages | `PUT /wiki/api/v2/pages` |
-| 5 | Attachments | Upload binaries (idempotent PUT) | `PUT /rest/api/content/{id}/child/attachment` |
+| 5 | Attachments | Compare each file with `manifest.json`, then upload it (idempotent PUT) | `PUT /rest/api/content/{id}/child/attachment` |
 | 6 | Comments | Footer comments; author/date prepended as text | `POST /wiki/api/v2/footer-comments` |
 | 7 | Labels | Re-apply page/blog labels | `POST /rest/api/content/{id}/label` |
 | 8 | Properties | Recreate content & space properties | `POST /wiki/api/v2/{type}/{id}/properties` |
@@ -258,7 +258,7 @@ Most of these are **Confluence Cloud REST API constraints — not tool bugs**. T
 | Inline comments | ❌ Backup only | text re-anchoring is unreliable via API; kept in backup. *(tool gap)* Pages only — inline comments on blog posts are not backed up |
 | Archived pages | ❌ Not backed up *(tool gap)* | backup reads current pages only |
 | Folders, whiteboards, databases, Smart Link embeds, app custom content | ❌ Not backed up *(tool gap)* | only pages and blog posts are read; a page inside a folder (or under any of these) is restored directly under the space homepage |
-| Failed attachment downloads / other failed reads during backup | ⚠️ Reported | listed in `manifest.json` under `not_read`; the backup is marked incomplete, `--validate` fails and the exit code is `1`. If the connection is gone for good, or a proxy answers everything with a sign-in page, the backup of that space stops and the next one is tried |
+| Failed attachment downloads / other failed reads during backup | ⚠️ Reported | listed in `manifest.json` under `not_read`; the backup is marked incomplete, `--validate` fails and the exit code is `1`. A restore from it brings back the rest, says in the last lines what the backup lacks, and exits with `1`, too. If the connection is gone for good, or a proxy answers everything with a sign-in page, the backup of that space stops and the next one is tried |
 | Space labels | ❌ Not restored | no API to set space-level labels |
 | Space permissions | ❌ Manual | cross-tenant identity remap; saved for review |
 | **Original author / creator** | ❌ Not settable | becomes the API user; original → attribution note at the top of the body (storage format) **+** `original_provenance` property |
@@ -273,11 +273,11 @@ Most of these are **Confluence Cloud REST API constraints — not tool bugs**. T
 
 - **Default: a NEW space is created.** The tool refuses to modify an existing space key.
 - **One backup directory keeps the state of one restore.** Before restoring the same backup into a *different* space (for example the real restore after a `SCRATCH` test), move `restore_progress.json` and `id_maps.json` out of the backup directory. Until then the tool refuses the second space and names both files. The same goes for a space that was deleted and created again. Start only one restore per backup directory at a time: two at once don't see each other's state and can post a comment twice.
-- **The backup directory has to be whole.** If a file that the backup had is missing, the restore stops before it creates anything. Without `restrictions.json`, for example, every private page would come back open.
+- **The backup directory has to be whole.** If a JSON file that the restore needs has got lost, the restore stops before it creates anything. Without `restrictions.json`, for example, every private page would come back open. A missing or damaged attachment does not stop it. Each file is compared with its size and SHA-256 in `manifest.json` and with the size that Confluence reported before it is uploaded, and one that is missing or doesn't fit is left out. The log names the file, its place in the backup and its page, everything else is restored, and the exit code is `1`. Put an intact copy in its place and run the same restore again to add it. `--validate` finds such files without a restore. (Backups from before 1.0.3 don't list attachments called `*.log`. Of those only the size is compared.)
 - **An interrupted restore goes on in the space it created**, without `--overwrite`. If somebody has edited a restored page in the meantime, a second run keeps their text and only corrects links in it.
 - **Touching an existing space requires `--overwrite` *and* typing the space key to confirm** (the menu always prompts; non-interactive CLI honors the flag). Even then, restore is **additive** — it deletes no pages — but the existing space's **homepage title and body are replaced** by the backup's homepage (the previous version stays in page history).
 - **A page whose title exists in the target space is refused**, together with all pages below it, and the exit code is `1`. So a restore into the space the backup came from is no way to get a deleted page back: the pages that still exist are refused, a deleted one returns only if it was directly below the homepage, the homepage goes back to its old text, and the homepage's comments are added a second time. Restore into a new space instead and move the page over.
-- **Dry-run** (`--dry-run`) prints the full plan and writes nothing. If a restore from this backup has been started already, it shows what is left to do.
+- **Dry-run** (`--dry-run`) prints the full plan and writes nothing. If a restore from this backup has been started already, it shows what is left to do. The menu offers this preview first and then asks whether to restore for real.
 - A **trashed (not-yet-purged) space key** is detected — restore stops and tells you to purge it (Settings → Data Management → Trashed Spaces) or pick another key.
 
 ---
@@ -356,7 +356,7 @@ All settings live in `.env` (see [Configure](#2-configure)); variables already e
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `CONFLUENCE_URL` | Yes | — | Cloud base URL, e.g. `https://your-domain.atlassian.net/wiki` (`/wiki` is appended if omitted) |
+| `CONFLUENCE_URL` | Yes | — | Cloud base URL, e.g. `https://your-domain.atlassian.net/wiki` (`/wiki` is appended if omitted). It has to start with `https://`, because every request holds your login. Only an address on this computer itself (`localhost`, `127.0.0.1` or `::1`) may start with `http://` |
 | `CONFLUENCE_EMAIL` | Yes* | — | Account email for API token auth |
 | `CONFLUENCE_API_TOKEN` | Yes* | — | API token — [generate here](https://id.atlassian.com/manage-api-tokens) |
 | `CONFLUENCE_COOKIE_HEADER` | Alt* | — | Full `Cookie:` header value for SSO auth |

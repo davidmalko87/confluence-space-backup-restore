@@ -1,7 +1,7 @@
 # old_backups.py — Rebuild what earlier versions of the tool left on disk
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Files as versions before 1.0.3 wrote them. Those backups have to stay usable."""
 
@@ -33,4 +33,6 @@ def as_made_by_1_0_2(folder: str) -> None:
     new = manifest.build(root, old["space_key"], tool_version="1.0.2", counts=old["counts"])
     # It called every backup complete and had no list of what is missing.
     del new["not_read"]
+    # An attached *.log passed for a log of the tool and was not listed.
+    new["files"] = [entry for entry in new["files"] if not entry["path"].endswith(".log")]
     manifest.write(new, root)

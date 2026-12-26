@@ -1,7 +1,7 @@
 # manifest.py — Backup manifest: file index, sha256 checksums, completion flag
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """A manifest.json is written LAST when a per-space backup completes.
 
@@ -13,6 +13,7 @@ integrity can be verified later and incomplete backups can be cleaned up safely.
 import hashlib
 import json
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -123,6 +124,33 @@ def missing(backup_dir: Path, man: dict[str, Any], names: Iterable[str]) -> list
 def attachment_gap(att_id: str, content_id: str) -> str:
     """Name an attachment file that a backup lacks, always in the same words."""
     return f"file of attachment {att_id} on content {content_id}"
+
+
+def sum_up_gaps(not_read: Iterable[str]) -> list[str]:
+    """Say in a few lines what a backup lacks, and how much of it.
+
+    An entry of ``not_read`` is a file (see ``attachment_gap``), the address of a list,
+    such as /api/v2/pages/7/labels, or a part of the space, such as "space labels". Nobody
+    knows how long an unread list is, so the pages and blog posts are counted instead.
+    """
+    names = {"footer-comments": "comments", "inline-comments": "inline comments",
+             "byOperation": "restrictions"}
+    files = 0
+    lists: Counter[str] = Counter()
+    others: list[str] = []
+    for gap in not_read:
+        if gap.startswith("/"):
+            name = gap.rsplit("/", 1)[1]
+            lists[names.get(name, name)] += 1
+        elif gap.startswith("file of attachment "):
+            files += 1
+        else:
+            others.append(gap)
+    return [
+        *([f"{files} attachment(s)"] if files else []),
+        *(f"{name} of {count} page(s) or blog post(s)" for name, count in sorted(lists.items())),
+        *sorted(others),
+    ]
 
 
 def validate(backup_dir: Path) -> tuple[bool, list[str]]:

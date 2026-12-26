@@ -275,6 +275,22 @@ def test_backup_that_1_0_2_damaged_can_be_used(
     assert {p: p.read_bytes() for p in files} == files
 
 
+def test_wrong_download_in_a_backup_of_1_0_2_is_not_restored(
+    wiki: FakeConfluence, backup: Callable, run_cli: Callable, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """It saved the sign-in page of a proxy as a contract, with the checksum of that page."""
+    page = wiki.add_page("SRC", "One")
+    wiki.add_attachment(page, "contract.pdf", b"%PDF 0123456789")
+    folder = backup()
+    [file] = Path(folder, "attachments").rglob("*_contract.pdf")
+    file.write_bytes(b"<html>")
+    as_made_by_1_0_2(folder)
+    caplog.clear()
+    assert run_cli("--restore", folder, "--target-key", "DST") == 1
+    assert "6 bytes instead of the 15 that Confluence reported" in caplog.text
+    assert wiki.titled("DST", "One")["attachments"] == []
+
+
 def test_backup_that_1_0_2_called_complete_although_a_file_is_missing(
     wiki: FakeConfluence, backup: Callable, run_cli: Callable, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -288,3 +304,8 @@ def test_backup_that_1_0_2_called_complete_although_a_file_is_missing(
     caplog.clear()
     assert run_cli("--validate", folder) == 1
     assert att_id in caplog.text
+    caplog.clear()
+    assert run_cli("--restore", folder, "--target-key", "DST") == 1
+    assert "contract.pdf" in caplog.text and "  1 attachments\n" in caplog.text
+    assert "The backup itself" not in caplog.text  # it doesn't know about the gap
+    assert [a["title"] for a in wiki.titled("DST", "One")["attachments"]] == ["ok.txt"]

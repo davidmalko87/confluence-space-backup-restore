@@ -1,7 +1,7 @@
 # config.py — Load and validate configuration from .env
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Configuration loader for the Confluence Space Backup & Restore Tool.
 
@@ -10,11 +10,16 @@ tunables are centralized here. Nothing site-specific is ever hardcoded.
 """
 
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+# Every request holds the login. Without https:// it can be read on the way, unless it
+# never leaves this computer.
+_SAFE_URL_RE = re.compile(r"https://|http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/|$)", re.I)
 
 
 @dataclass
@@ -60,8 +65,11 @@ class ConfluenceConfig:
             errors.append("CONFLUENCE_URL is required (e.g. https://you.atlassian.net/wiki)")
         else:
             self.confluence_url = self.confluence_url.strip().rstrip("/")
-            if not self.confluence_url.lower().startswith(("https://", "http://")):
-                errors.append("CONFLUENCE_URL must start with https:// or http://")
+            if not _SAFE_URL_RE.match(self.confluence_url):
+                errors.append(
+                    "CONFLUENCE_URL must start with https://, otherwise your login would be "
+                    "sent unencrypted"
+                )
             if "/wiki/" in self.confluence_url:
                 errors.append("CONFLUENCE_URL must end with /wiki, without the address of a page")
             elif not self.confluence_url.endswith("/wiki"):

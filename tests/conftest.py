@@ -1,7 +1,7 @@
 # conftest.py — Shared fixtures for the end-to-end tests
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Fixtures that run the real backup and restore code against `FakeConfluence`."""
 

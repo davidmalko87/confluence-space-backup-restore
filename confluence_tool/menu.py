@@ -1,7 +1,7 @@
 # menu.py — Interactive CLI menu (organized into sections)
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """The interactive front-end. Mirrors the sibling Jira tool's UX: three labelled
 sections, "Press Enter to return to menu" pauses, and 'b' to go back from a
@@ -133,28 +133,29 @@ def _menu_restore(config: ConfluenceConfig, client: ConfluenceClient | None) -> 
         warn("No target key; cancelled.")
         return
     dry = input("  Dry-run preview first? [Y/n]: ").strip().lower() != "n"
+    if dry and not _preview_restore(config, client, backup_dir, target_key):
+        return
 
-    manager = RestoreManager(client, config, dry_run=dry)
+    manager = RestoreManager(client, config)
     overwrite = False
-    if not dry:
-        # Detect an existing target to decide whether overwrite confirmation is needed.
-        # A restore that only has to go on needs none.
-        try:
-            existing = not manager.is_under_way(backup_dir) and _space_exists(client, target_key)
-        except (RestoreError, *REQUEST_ERRORS) as exc:
-            error(f"Restore error: {exc}")
-            _pause()
-            return
-        if existing:
-            warn(f"Space '{target_key}' already exists.")
-            if input("  Restore INTO it (overwrite)? [y/N]: ").strip().lower() == "y":
-                typed = input(f"  Type the space key '{target_key}' to confirm: ").strip()
-                overwrite = typed == target_key
-                if not overwrite:
-                    error("Confirmation failed; cancelled.")
-                    return
-            else:
+    # Detect an existing target to decide whether overwrite confirmation is needed.
+    # A restore that only has to go on needs none.
+    try:
+        existing = not manager.is_under_way(backup_dir) and _space_exists(client, target_key)
+    except (RestoreError, *REQUEST_ERRORS) as exc:
+        error(f"Restore error: {exc}")
+        _pause()
+        return
+    if existing:
+        warn(f"Space '{target_key}' already exists.")
+        if input("  Restore INTO it (overwrite)? [y/N]: ").strip().lower() == "y":
+            typed = input(f"  Type the space key '{target_key}' to confirm: ").strip()
+            overwrite = typed == target_key
+            if not overwrite:
+                error("Confirmation failed; cancelled.")
                 return
+        else:
+            return
 
     try:
         success = manager.restore(backup_dir, target_key, overwrite=overwrite)
@@ -162,6 +163,31 @@ def _menu_restore(config: ConfluenceConfig, client: ConfluenceClient | None) -> 
     except ConfluenceApiError as exc:
         error(f"Restore error: {exc}")
     _pause()
+
+
+def _preview_restore(
+    config: ConfluenceConfig, client: ConfluenceClient, backup_dir: str, target_key: str,
+) -> bool:
+    """Show what a restore would do. Returns True if the user then wants to do it for real."""
+    manager = RestoreManager(client, config, dry_run=True)
+    success = manager.restore(backup_dir, target_key)
+    if not manager.finished:
+        error("The preview could not be finished (see above). Nothing was written.")
+        _pause()
+        return False
+    if success:
+        ok("This was only the preview, nothing was written.")
+    else:
+        warn("This was only the preview, nothing was written. The restore would not bring "
+             "everything back (see above).")
+    while True:
+        answer = input("  Restore for real now? [y/N]: ").strip().lower()
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("", "n", "no"):
+            return False
+        # After a long preview, a slip of the finger must not end in the menu.
+        warn("Please answer y or n.")
 
 
 def _menu_validate(config: ConfluenceConfig) -> None:

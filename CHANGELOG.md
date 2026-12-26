@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-26
+
+Four corrections, found by trying out 1.0.3 the way a new user would. Backups are made
+as before.
+
+**Scripts that restore a backup with gaps:** `--restore` now ends with 1 if the backup
+itself lacks something (`not_read` in its `manifest.json`), also with `--dry-run`. It
+could be 0 before.
+
+**If you have restored a backup with an earlier version, run `--validate` on it.** If it
+reports a damaged attachment, the damaged file may be in Confluence now. The restore
+does not send a file twice, so replace it there by hand.
+
+### Fixed
+- **A damaged attachment was uploaded without a word.** If a file in the backup folder had
+  been cut off or changed, the restore put it on the page and called itself complete. Now
+  it compares each file with its size and SHA-256 in `manifest.json` first, and with the
+  size that Confluence reported, because versions before 1.0.3 could save a wrong download.
+  A file that is missing or doesn't fit is left out, and the log names it, its page and
+  what is wrong. Everything else is restored, and the exit code is 1. `--dry-run` finds
+  such files, too, so it now reads every attachment.
+- **The restore of a backup with gaps called itself complete.** If the comments, labels or
+  restrictions of a page could not be read during the backup, the last line was "Restore
+  complete." and the exit code 0. The last lines now say what the backup lacks, how much
+  of it, and that only a new backup can bring it.
+- **The login could be sent unencrypted.** The notes for 1.0.3 called a `CONFLUENCE_URL`
+  without `https://` a configuration error, but one with `http://` was still accepted. It
+  is now accepted only for `localhost`, `127.0.0.1` and `::1`.
+- **The menu said "Restore finished." after a preview**, although nothing had been
+  written, and it never asked about the real restore. It now says that this was the
+  preview and asks whether to restore for real. A yes goes on with the same backup and
+  space key, and an existing space has to be confirmed as always.
+- A preview that found a problem said "Restore finished, but not restored". It now says
+  what a restore would leave out.
+- README: a missing backup file stops the restore only if it is a JSON file. The page now
+  says what happens with a missing or damaged attachment.
+
 ## [1.0.3] - 2026-12-26
 
 The backup and the restore now run in the test suite against a fake Confluence,

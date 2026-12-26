@@ -1,7 +1,7 @@
 # backup.py — Per-space Confluence backup via REST (streaming to disk)
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """BackupManager reads a single Confluence space through the REST API and
 streams it to disk: pages (storage body) + hierarchy, blog posts, attachments

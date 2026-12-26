@@ -158,6 +158,26 @@ def test_deleted_attachment_is_reported_once(tmp_path: Path) -> None:
     assert manifest.validate(tmp_path)[1] == ["missing file: attachments/1/att7_a.pdf"]
 
 
+def test_gaps_are_summed_up_by_kind() -> None:
+    assert manifest.sum_up_gaps({
+        manifest.attachment_gap("att7", "1"), manifest.attachment_gap("att8", "1"),
+        "/api/v2/pages/1/attachments", "/api/v2/pages/1/footer-comments",
+        "/api/v2/pages/2/footer-comments", "/api/v2/blogposts/3/footer-comments",
+        "/api/v2/pages/2/inline-comments", "/api/v2/pages/1/versions",
+        "/rest/api/content/1/restriction/byOperation", "space permissions", "space labels",
+    }) == [
+        "2 attachment(s)",
+        "attachments of 1 page(s) or blog post(s)",
+        "comments of 3 page(s) or blog post(s)",
+        "inline comments of 1 page(s) or blog post(s)",
+        "restrictions of 1 page(s) or blog post(s)",
+        "versions of 1 page(s) or blog post(s)",
+        "space labels",
+        "space permissions",
+    ]
+    assert manifest.sum_up_gaps([]) == []
+
+
 def test_verify_native_zip_rejects_non_zip(tmp_path):
     f = tmp_path / "x.zip"
     f.write_text("<html>401</html>", encoding="utf-8")

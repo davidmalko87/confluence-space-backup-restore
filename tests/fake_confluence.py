@@ -1,7 +1,7 @@
 # fake_confluence.py — In-memory Confluence Cloud stand-in for end-to-end tests
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """A small HTTP server that answers like the parts of Confluence Cloud this
 tool uses.

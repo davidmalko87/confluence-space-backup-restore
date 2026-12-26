@@ -1,7 +1,7 @@
 # utils.py — Shared utilities for Confluence Space Backup & Restore Tool
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Shared helpers: logging, JSON I/O (incl. streaming writes), filename
 sanitization, cross-version rmtree, storage-format text extraction, and

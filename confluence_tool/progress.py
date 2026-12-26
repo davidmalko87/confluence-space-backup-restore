@@ -1,7 +1,7 @@
 # progress.py — Resumability and state tracking for restore
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """ProgressTracker persists restore state across runs so an interrupted restore
 can resume without duplicating work.

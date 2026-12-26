@@ -43,9 +43,24 @@ def test_url_that_can_not_work_is_error(url: str) -> None:
     assert any("CONFLUENCE_URL" in e for e in _cfg(confluence_url=url).validate())
 
 
-@pytest.mark.parametrize("url", ["HTTPS://acme.atlassian.net", " http://127.0.0.1:8090/wiki/ "])
+@pytest.mark.parametrize("url", [
+    "HTTPS://acme.atlassian.net", " http://127.0.0.1:8090/wiki/ ", "http://localhost",
+    "HTTP://LocalHost:8090/wiki", "http://[::1]:8090/wiki",
+])
 def test_unusual_url_that_works_is_accepted(url: str) -> None:
     assert _cfg(confluence_url=url).validate() == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://acme.atlassian.net/wiki", "HTTP://acme.atlassian.net", "acme.atlassian.net",
+    "http://192.168.1.20:8090", "http://localhost.acme.net", "http://127.0.0.1.acme.net/wiki",
+    "http://localhost:80@acme.net/wiki", "http://[::1", "ftp://localhost",
+])
+def test_url_that_would_send_the_login_unencrypted_is_error(url: str) -> None:
+    """The message of 1.0.3 even offered http://."""
+    [problem] = _cfg(confluence_url=url).validate()
+    assert "CONFLUENCE_URL" in problem and "https://" in problem and "unencrypted" in problem
+    assert "http://" not in problem
 
 
 def test_missing_url_is_error():
