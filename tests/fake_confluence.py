@@ -1,5 +1,7 @@
 # fake_confluence.py — In-memory Confluence Cloud stand-in for end-to-end tests
 # Author: David Malko
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """A small HTTP server that answers like the parts of Confluence Cloud this
 tool uses.
@@ -8,13 +10,15 @@ It listens on 127.0.0.1, so the tests go through the real client: JSON bodies,
 cursors, redirects, multipart uploads, retries and dropped connections, with no
 network and no account. Only behaviour that a backup or a restore depends on is
 modelled. Where Confluence's behaviour isn't obvious, the source is named next
-to the rule.
+to the rule. Names and limits of parameters follow Atlassian's description of the API:
+https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json
 """
 
 import json
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -32,8 +36,15 @@ class Failure:
     body: Any = None
     times: int = 1
     contains: str = ""
-    drop: bool = False
-    after: bool = False  # drop the connection only once the request is done
+    headers: dict[str, str] = field(default_factory=dict)
+    drop: bool = False  # close the connection instead of answering
+    after: bool = False  # carry the request out first; only its answer goes wrong
+    cut: int | None = None  # answer properly, but break off after this many bytes
+
+
+def now() -> str:
+    """Return the current time the way Confluence writes it."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 class ConfluenceError(Exception):
@@ -123,18 +134,29 @@ class FakeConfluence:
             "id": content_id, "kind": kind, "status": "current", "title": title,
             "spaceId": self.space(space_key)["id"], "parentId": parent,
             "authorId": "acc-ann", "createdAt": "2026-01-02T10:00:00.000Z",
-            "version": {"number": 1, "message": "", "authorId": "acc-ann"},
+            "version": {
+                "number": 1, "message": "", "authorId": "acc-ann",
+                "createdAt": "2026-01-02T10:00:00.000Z",
+            },
             "body": body, "attachments": [], "footer-comments": [], "inline-comments": [],
-            "labels": [], "properties": [], "versions": [], "restrictions": {}, **extra,
+            "labels": [], "properties": [], "versions": [], "restrictions": {},
+            "position": int(content_id), **extra,
         }
         return content_id
 
-    def add_comment(self, content_id: str, body: str) -> str:
+    def edit(self, content: dict, text: str) -> None:
+        """Let somebody add text to a page or blog post, as in the editor."""
+        self._save_version(content, content["body"] + text, "acc-ann", "")
+
+    def add_comment(
+        self, content_id: str, body: str, created: str = "2026-01-03T10:00:00.000Z",
+        author: str = "acc-ann",
+    ) -> str:
         """Add a footer comment to a page or blog post."""
         comment_id = self.new_id()
         self.content[content_id]["footer-comments"].append({
             "id": comment_id, "text": body,
-            "version": {"number": 1, "authorId": "acc-ann", "createdAt": "2026-01-03T10:00:00.000Z"},
+            "version": {"number": 1, "authorId": author, "createdAt": created},
         })
         return comment_id
 
@@ -142,7 +164,9 @@ class FakeConfluence:
         """Attach a file to a page or blog post."""
         att_id = f"att{self.new_id()}"
         self.files[att_id] = data
-        self.content[content_id]["attachments"].append({"id": att_id, "title": title})
+        self.content[content_id]["attachments"].append(
+            {"id": att_id, "title": title, "fileSize": len(data)}
+        )
         return att_id
 
     def fail(self, method: str, pattern: str, **options: Any) -> Failure:
@@ -183,9 +207,7 @@ class FakeConfluence:
             )
             if fault:
                 fault.times -= 1
-            if fault and not fault.after:
-                status, body = fault.status, fault.body
-            else:
+            if fault is None or fault.after or fault.cut is not None:
                 try:
                     status, body = self._route(method, path, parse_qs(url.query), raw, request)
                 except ConfluenceError as exc:
@@ -194,6 +216,8 @@ class FakeConfluence:
                 request.close_connection = True
                 request.connection.close()
                 return
+            if fault and fault.cut is None:
+                status, body, headers = fault.status, fault.body, dict(fault.headers)
         if status == 302:
             headers["Location"], body = body, None
         data = body if isinstance(body, bytes) else (
@@ -204,6 +228,9 @@ class FakeConfluence:
             request.send_header(name, value)
         request.send_header("Content-Length", str(len(data)))
         request.end_headers()
+        if fault and fault.cut is not None:
+            data = data[:fault.cut]
+            request.close_connection = True
         request.wfile.write(data)
 
     def _route(
@@ -214,12 +241,13 @@ class FakeConfluence:
         one = {name: values[0] for name, values in query.items()}
         if path.startswith("/media/"):
             return 200, self.files[path.removeprefix("/media/")]
+        self._refuse_what_confluence_refuses(path, one, request)
         if match := re.fullmatch(r"/rest/api/content/(\d+)/child/attachment", path):
             return 200, self._upload(self._content(match[1]), raw, request)
         body = json.loads(raw) if raw else None
 
         if path == "/api/v2/spaces":
-            found = [s for s in self.spaces.values() if s["key"] == one["keys"]]
+            found = [s for s in self.spaces.values() if one.get("keys") in (None, s["key"])]
             return 200, {"results": [self._space_view(s) for s in found]}
         if match := re.fullmatch(r"/api/v2/spaces/([\w-]+)(?:/(\w+))?", path):
             return self._space_route(method, match[1], match[2], one, body)
@@ -239,7 +267,7 @@ class FakeConfluence:
             return self._content_route(method, self._content(match[2]), match[3], one, body)
         if path == "/api/v2/footer-comments":
             target = self._content(body.get("pageId") or body.get("blogPostId"))
-            return 201, {"id": self.add_comment(target["id"], body["body"]["value"])}
+            return 201, {"id": self.add_comment(target["id"], body["body"]["value"], now(), ME)}
 
         if path == "/rest/api/space":
             return 200, self._create_space(body)
@@ -257,7 +285,7 @@ class FakeConfluence:
         if match := re.fullmatch(r"/rest/api/content/(\d+)/child/attachment/(\w+)/download", path):
             return 302, f"{self.url}/media/{match[2]}"
         if match := re.fullmatch(r"/rest/api/content/(\d+)/label", path):
-            labels = self._content(match[1])["labels"]
+            labels = self._check_editor(self._content(match[1]), 400)["labels"]
             labels.extend(lab for lab in body if lab not in labels)
             return 200, {"results": labels}
         if match := re.fullmatch(r"/rest/api/content/(\d+)/restriction(/byOperation)?", path):
@@ -266,6 +294,20 @@ class FakeConfluence:
                 self._restrict(content, body)
             return 200, self._restriction_view(content)
         raise ConfluenceError(404, f"No route for {method} {path}")
+
+    @staticmethod
+    def _refuse_what_confluence_refuses(
+        path: str, one: dict[str, str], request: BaseHTTPRequestHandler,
+    ) -> None:
+        if "Authorization" not in request.headers:
+            raise ConfluenceError(401, "Unauthorized")
+        if path.startswith("/api/v2/") and int(one.get("limit") or 25) > 250:
+            raise ConfluenceError(400, "limit has to be between 1 and 250")
+        if one.get("body-format", "storage") not in ("storage", "atlas_doc_format"):
+            raise ConfluenceError(400, "Unknown body-format")
+        # Not "storage", which pages take: that blocked every backup once.
+        if one.get("description-format", "plain") not in ("plain", "view"):
+            raise ConfluenceError(400, "Unknown description-format")
 
     # ---- shapes --------------------------------------------------------
 
@@ -283,8 +325,8 @@ class FakeConfluence:
         """Render a page; its body only in the format that was asked for."""
         view = {
             k: content[k]
-            for k in ("id", "status", "title", "spaceId", "parentId", "authorId", "createdAt",
-                      "version")
+            for k in ("id", "status", "title", "spaceId", "parentId", "position", "authorId",
+                      "createdAt", "version")
         }
         if body_format:
             view["body"] = {
@@ -342,8 +384,10 @@ class FakeConfluence:
                 self._update(content, body)
             return 200, self._view(content, one.get("body-format"))
         if method == "POST":
-            return 200, self._add_property(content["properties"], body)
+            return 200, self._add_property(self._check_editor(content, 404)["properties"], body)
         rows = content[part]
+        if part == "versions":
+            rows = [content["version"], *reversed(rows)]
         if part.endswith("-comments"):
             rows = [
                 {**{k: v for k, v in c.items() if k != "text"},
@@ -358,13 +402,15 @@ class FakeConfluence:
         return self._space_view(self.add_space(body["key"], body["name"]))
 
     def _check_title(self, space_id: str, kind: str, title: str, own_id: str = "") -> None:
-        """Titles are unique in a space.
+        """Titles are unique in a space, those of blog posts per day.
 
         https://community.atlassian.com/forums/Confluence-questions/x/qaq-p/1380808
+        https://jira.atlassian.com/browse/CONFCLOUD-78602
         """
         for other in self.content.values():
             if (other["spaceId"], other["kind"], other["title"]) == (space_id, kind, title) \
-                    and other["id"] != own_id:
+                    and other["id"] != own_id \
+                    and (kind == "pages" or other["createdAt"][:10] == now()[:10]):
                 raise ConfluenceError(
                     400, "A page with this title already exists: A page already exists with "
                     "the same TITLE in this space",
@@ -378,16 +424,40 @@ class FakeConfluence:
             self._content(parent)
         return self.content[self.add_page(
             space["key"], body["title"], body["body"]["value"], parent, kind, authorId=ME,
+            createdAt=now(),
         )]
 
     def _update(self, content: dict, body: dict) -> None:
+        self._check_editor(content, 404)
         if body["version"]["number"] != content["version"]["number"] + 1:
             raise ConfluenceError(409, "Version must be incremented")
         self._check_title(content["spaceId"], content["kind"], body["title"], content["id"])
-        content.update(title=body["title"], body=body["body"]["value"], version={
-            "number": body["version"]["number"], "authorId": ME,
-            "message": body["version"].get("message", ""),
-        })
+        content["title"] = body["title"]
+        self._save_version(content, body["body"]["value"], ME, body["version"].get("message", ""))
+
+    @staticmethod
+    def _save_version(content: dict, text: str, author: str, message: str) -> None:
+        """Replace a body; the version before it stays in the page history."""
+        content["versions"].append(content["version"])
+        content["body"] = text
+        content["version"] = {
+            "number": content["version"]["number"] + 1, "message": message, "authorId": author,
+            "createdAt": now(),
+        }
+
+    @staticmethod
+    def _check_editor(content: dict, status: int) -> dict:
+        """Refuse a change to a page that the API user may only view.
+
+        Seen on a real site on 26 December 2026: whoever is on the list of viewers, while
+        there is no list of editors, can comment on the page and change its restrictions,
+        but not its text, files, labels or properties.
+        """
+        lists = content["restrictions"]
+        editors = {u["accountId"] for u in (lists.get("update") or {}).get("user", ())}
+        if any((lists.get("read") or {}).values()) and ME not in editors:
+            raise ConfluenceError(status, "Not permitted")
+        return content
 
     @staticmethod
     def _add_property(properties: list[dict], body: dict) -> dict:
@@ -410,6 +480,8 @@ class FakeConfluence:
                 if group.get("id") not in self.groups:
                     raise ConfluenceError(400, "No group found")
             new[entry["operation"]] = {"user": who["user"], "group": who["group"]}
+        # An empty list lifts the restriction; an operation that isn't named keeps its list.
+        new = {op: who for op, who in new.items() if any(who.values())}
         ids = {op: {u["accountId"] for u in who["user"]} for op, who in new.items()}
         groups = {op: {g["id"] for g in who["group"]} for op, who in new.items()}
         for operation in new:
@@ -427,6 +499,7 @@ class FakeConfluence:
         content["restrictions"] = new
 
     def _upload(self, content: dict, raw: bytes, request: BaseHTTPRequestHandler) -> dict:
+        self._check_editor(content, 403)
         if request.headers.get("X-Atlassian-Token") != "no-check":
             raise ConfluenceError(403, "XSRF check failed")
         boundary = re.search(r"boundary=(\S+)", request.headers["Content-Type"])[1]
@@ -435,6 +508,7 @@ class FakeConfluence:
         existing = next((a for a in content["attachments"] if a["title"] == title), None)
         if existing:
             self.files[existing["id"]] = data[:-2]
+            existing["fileSize"] = len(data) - 2
             return {"results": [existing]}
         self.add_attachment(content["id"], title, data[:-2])
         return {"results": [content["attachments"][-1]]}

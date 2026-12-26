@@ -29,8 +29,9 @@ def test_item_tracking(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["id_maps.json", "restore_progress.json"])
-def test_damaged_state_is_not_silently_replaced(tmp_path, name):
-    (tmp_path / name).write_text('{"pages": {"1"')
+@pytest.mark.parametrize("content", ['{"pages": {"1"', "", "[]", "null"])
+def test_damaged_state_is_not_silently_replaced(tmp_path, name, content):
+    (tmp_path / name).write_text(content)
     with pytest.raises(RestoreError, match=name):
         ProgressTracker(str(tmp_path))
 

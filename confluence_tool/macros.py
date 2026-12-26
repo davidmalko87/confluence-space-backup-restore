@@ -1,7 +1,7 @@
 # macros.py — Remap content-ID references in page bodies after restore
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """On restore, every page/blog post gets a NEW numeric content ID. Any body
 that references an OLD ID (links, include/excerpt-include macros, ID-rooted
@@ -10,7 +10,8 @@ references from the tool's old->new map, in a second pass once all new IDs exist
 
 Scope & honesty: the robust, safe target is the ``ri:content-id`` attribute used
 by ``<ri:page>`` / ``<ri:blog-post>`` references (covers the large majority of
-ID-based links and include macros). Numeric-only macro parameters (e.g. a raw
+ID-based links and include macros), and links that hold the address of a page of
+the same space. Numeric-only macro parameters (e.g. a raw
 ``<ac:parameter ac:name="pageId">123</ac:parameter>``) are NOT auto-rewritten —
 blindly replacing bare numbers risks corrupting unrelated content — but their
 presence is reported so the operator knows to check those macros.
@@ -18,7 +19,8 @@ presence is reported so the operator knows to check those macros.
 
 import json
 import re
-from typing import Any
+from collections.abc import Collection
+from typing import Any, NamedTuple
 
 # ri:content-id="12345" inside <ri:page>/<ri:blog-post> references.
 _RI_CONTENT_ID_RE = re.compile(r'(ri:content-id=")(\d+)(")')
@@ -28,6 +30,16 @@ _RI_CONTENT_ID_RE = re.compile(r'(ri:content-id=")(\d+)(")')
 # restore into a different key, only that source key is rewritten to the target;
 # links to other spaces are left untouched.
 _RI_SPACE_KEY_RE = re.compile(r'(ri:space-key=")([^"]+)(")')
+
+# The address of a page, with or without the site in front. The editor stores links to
+# pages by title, but bodies written by scripts keep the address, and atlas_doc_format
+# has nothing else.
+_PAGE_ADDRESS_RE = re.compile(
+    r"(?P<site>https?://(?P<host>[^/?#]+))?/wiki/"
+    r"(?:spaces/(?P<key>[^/?#]+)/pages/(?P<id>\d+)"
+    r"|pages/viewpage\.action\?(?:[^#]*[&;])?pageId=(?P<page_id>\d+))"
+)
+_HREF_RE = re.compile(r'(\shref=")([^"]+)(")')
 
 # Structured-macro names that commonly embed a page/content ID and may need a
 # manual look if an unmapped ID remains. Used for reporting only.
@@ -41,10 +53,49 @@ ID_BEARING_MACROS = (
 _MACRO_NAME_RE = re.compile(r'ac:name="([^"]+)"')
 
 
+class PageMove(NamedTuple):
+    """From where to where the pages of a backup go, for links that hold an address."""
+
+    source_site: str  # as in the manifest: the first part of the host name
+    source_key: str
+    source_ids: Collection[str]  # everything that is in the backup
+    target_origin: str
+    target_key: str
+
+
+def _remap_address(address: str, id_map: dict[str, str], move: PageMove) -> tuple[str, str]:
+    """Point the address of a backed-up page to the restored one.
+
+    Returns:
+        (new_address, missing): ``missing`` is the old ID of a page that is in the
+        backup but not restored yet, otherwise empty. Any other address stays as it is.
+    """
+    match = _PAGE_ADDRESS_RE.match(address)
+    if not match:
+        return address, ""
+    old_id = match["id"] or match["page_id"]
+    if (
+        old_id not in move.source_ids
+        or (match["host"] and match["host"].split(".")[0] != move.source_site)
+        or (match["key"] and match["key"].upper() != move.source_key.upper())
+    ):
+        return address, ""
+    new_id = id_map.get(old_id)
+    if new_id is None:
+        return address, old_id
+    site = move.target_origin if match["site"] else ""
+    if match["key"]:
+        start = f"{site}/wiki/spaces/{move.target_key}/pages/"
+    else:
+        start = site + address[len(match["site"] or ""):match.start("page_id")]
+    return start + new_id + address[match.end():], ""
+
+
 def remap_storage(
     storage: str,
     id_map: dict[str, str],
     space_key_map: dict[str, str] | None = None,
+    move: PageMove | None = None,
 ) -> tuple[str, set[str]]:
     """Rewrite ri:content-id and (source) ri:space-key references in a body.
 
@@ -54,6 +105,7 @@ def remap_storage(
         space_key_map: old space key -> new space key. Only keys present in the
             map are rewritten (typically just the source space's own key);
             references to other spaces are left untouched.
+        move: If given, links with the address of a backed-up page are rewritten, too.
 
     Returns:
         (new_storage, unmapped) where ``unmapped`` is the set of old content IDs
@@ -83,14 +135,25 @@ def remap_storage(
 
         out = _RI_SPACE_KEY_RE.sub(_sub_key, out)
 
+    if move:
+        def _sub_address(match: re.Match[str]) -> str:
+            address, missing = _remap_address(match.group(2), id_map, move)
+            unmapped.update({missing} - {""})
+            return f"{match.group(1)}{address}{match.group(3)}"
+
+        out = _HREF_RE.sub(_sub_address, out)
+
     return out, unmapped
 
 
-def remap_adf(adf: str, id_map: dict[str, str]) -> tuple[str, set[str]]:
+def remap_adf(
+    adf: str, id_map: dict[str, str], move: PageMove | None = None,
+) -> tuple[str, set[str]]:
     """Best-effort ID remap for an atlas_doc_format (ADF JSON) body.
 
     Walks the JSON and replaces string values under common content-ID keys
-    (``contentId``, ``content-id``) when present in the map. ADF round-trips are
+    (``contentId``, ``content-id``) when present in the map, and the addresses of
+    backed-up pages in links and cards if ``move`` is given. ADF round-trips are
     inherently lossier for legacy macros; storage format is recommended.
     """
     if not adf:
@@ -114,6 +177,9 @@ def remap_adf(adf: str, id_map: dict[str, str]) -> tuple[str, set[str]]:
                         new[key] = value
                     else:
                         new[key] = mapped
+                elif move and key in ("href", "url") and isinstance(value, str):
+                    new[key], missing = _remap_address(value, id_map, move)
+                    unmapped.update({missing} - {""})
                 else:
                     new[key] = _walk(value)
             return new
@@ -132,15 +198,16 @@ def remap_body(
     representation: str,
     id_map: dict[str, str],
     space_key_map: dict[str, str] | None = None,
+    move: PageMove | None = None,
 ) -> tuple[str, set[str]]:
-    """Dispatch ID/space-key remapping by body representation (storage or ADF).
+    """Dispatch ID/space-key/address remapping by body representation (storage or ADF).
 
     Space-key remapping applies to storage format only (ADF page references are
     content-ID based).
     """
     if representation == "atlas_doc_format":
-        return remap_adf(value, id_map)
-    return remap_storage(value, id_map, space_key_map)
+        return remap_adf(value, id_map, move)
+    return remap_storage(value, id_map, space_key_map, move)
 
 
 def body_has_content_ids(value: str, representation: str) -> bool:

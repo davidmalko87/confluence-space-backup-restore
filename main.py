@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # main.py — Entry point for Confluence Space Backup & Restore Tool (repo clone usage)
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Confluence Cloud per-space Backup & Restore Tool.
 

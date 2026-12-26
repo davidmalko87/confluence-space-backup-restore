@@ -1,5 +1,7 @@
 # conftest.py — Shared fixtures for the end-to-end tests
 # Author: David Malko
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Fixtures that run the real backup and restore code against `FakeConfluence`."""
 
@@ -27,6 +29,16 @@ def wiki(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeConfluence]:
     server.add_space("SRC", "Source")
     yield server
     server.close()
+
+
+@pytest.fixture
+def waits(wiki: FakeConfluence, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The pauses that the client makes, in seconds, without the ones of 0."""
+    asked: list[float] = []
+    monkeypatch.setattr(
+        "confluence_tool.api_client.time.sleep", lambda s: asked.append(s) if s else None,
+    )
+    return asked
 
 
 @pytest.fixture

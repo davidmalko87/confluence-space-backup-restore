@@ -1,7 +1,7 @@
 # manifest.py — Backup manifest: file index, sha256 checksums, completion flag
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """A manifest.json is written LAST when a per-space backup completes.
 
@@ -15,7 +15,9 @@ import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
+
+from confluence_tool.utils import load_json
 
 MANIFEST_NAME = "manifest.json"
 SCHEMA_VERSION = 1
@@ -35,18 +37,18 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 
 
 def _index_files(backup_dir: Path) -> list[dict[str, Any]]:
-    """Build a sorted file index (relative path, size, sha256).
+    """Build a sorted file index (relative path, size, sha256) without the manifest.
 
-    Excludes the manifest itself and any *.log (logs are not part of the
-    backup payload and are gitignored as potentially sensitive).
+    A *.log in here is an attachment: the tool's own log is written next to the
+    backup folders, never into one.
     """
     entries: list[dict[str, Any]] = []
     for path in sorted(backup_dir.rglob("*")):
         if not path.is_file():
             continue
-        if path.name == MANIFEST_NAME or path.suffix == ".log":
-            continue
         rel = path.relative_to(backup_dir).as_posix()
+        if rel == MANIFEST_NAME:
+            continue
         entries.append({
             "path": rel,
             "size": path.stat().st_size,
@@ -97,9 +99,10 @@ def read(backup_dir: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        man = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError):
         return None
+    return man if isinstance(man, dict) else None
 
 
 def is_complete(backup_dir: Path) -> bool:
@@ -108,31 +111,80 @@ def is_complete(backup_dir: Path) -> bool:
     return bool(man and man.get("complete"))
 
 
-def validate(backup_dir: Path) -> tuple[bool, list[str]]:
-    """Verify every file in the manifest against its recorded size + sha256.
+def missing(backup_dir: Path, man: dict[str, Any], names: Iterable[str]) -> list[str]:
+    """Return those of the named files that the backup had and that are gone now.
 
-    Returns (ok, issues). A missing manifest, an incomplete flag, a missing
-    file, or a checksum mismatch each appends an issue.
+    What was not backed up has no file either. Only the manifest tells the two apart.
+    """
+    listed = {entry.get("path") for entry in man.get("files") or []}
+    return [name for name in names if name in listed and not (backup_dir / name).exists()]
+
+
+def attachment_gap(att_id: str, content_id: str) -> str:
+    """Name an attachment file that a backup lacks, always in the same words."""
+    return f"file of attachment {att_id} on content {content_id}"
+
+
+def validate(backup_dir: Path) -> tuple[bool, list[str]]:
+    """Check that a backup is whole and can be read.
+
+    Every file has to fit its recorded size + sha256, every JSON file has to be
+    readable, and every attachment in the index needs its file. A checksum alone
+    proves only that a file is what the backup wrote, not that it is of any use.
+
+    Returns (ok, issues). A missing manifest and an incomplete flag are issues, too.
+    A JSON file that can be repaired while reading is none; ``load_json`` logs it.
     """
     man = read(backup_dir)
     if not man:
-        return False, ["No manifest found — backup incomplete or missing"]
+        return False, ["No manifest found: backup incomplete or missing"]
 
     issues: list[str] = []
+    not_read = man.get("not_read", [])
     if not man.get("complete"):
         issues.append("manifest is marked incomplete")
-    issues.extend(f"not read during the backup: {what}" for what in man.get("not_read", []))
+    issues.extend(f"not read during the backup: {what}" for what in not_read)
 
+    attachments: list[dict[str, Any]] = []
+    bad_files: list[str] = []
     for entry in man.get("files", []):
         rel = entry.get("path", "")
         target = backup_dir / rel
+        problem = ""
         if not target.exists():
-            issues.append(f"missing file: {rel}")
-            continue
-        if target.stat().st_size != entry.get("size"):
-            issues.append(f"size mismatch: {rel}")
+            problem = f"missing file: {rel}"
+        elif target.stat().st_size != entry.get("size"):
+            problem = f"size mismatch: {rel}"
         elif sha256_file(target) != entry.get("sha256"):
-            issues.append(f"sha256 mismatch (corrupt): {rel}")
+            problem = f"sha256 mismatch (corrupt): {rel}"
+        elif rel.endswith(".json") and not rel.startswith("attachments/"):
+            try:
+                content = load_json(str(target))
+                if rel == "attachments.json":
+                    attachments = content
+            except (ValueError, OSError) as exc:
+                problem = f"not readable as JSON: {rel} ({exc})"
+        if problem:
+            issues.append(problem)
+            bad_files.append(rel)
+
+    # "attachments/1/att7_a.pdf" -> "attachments/1/att7"
+    reported = {rel.split("_", 1)[0] for rel in bad_files}
+    for record in attachments:
+        att = record.get("attachment", {})
+        att_id, content_id = str(att.get("id", "")), str(record.get("contentId"))
+        gap = attachment_gap(att_id, content_id)
+        if gap in not_read or f"attachments/{content_id}/{att_id}" in reported:
+            continue
+        file = next((backup_dir / "attachments" / content_id).glob(f"{att_id}_*"), None)
+        size = att.get("fileSize")
+        if file is None:
+            issues.append(f"missing {gap}")
+        elif size and file.stat().st_size != size:
+            issues.append(
+                f"{file.stat().st_size} bytes instead of the {size} that Confluence reported: "
+                f"{file.relative_to(backup_dir).as_posix()}"
+            )
 
     return (not issues), issues
 
@@ -151,7 +203,7 @@ def verify_native_zip(zip_path: Path) -> tuple[bool, str]:
         except OSError:
             pass
         return False, (
-            f"not a ZIP (starts with {head!r}) — likely an HTML error/login page "
+            f"not a ZIP (starts with {head!r}), likely an HTML error/login page "
             "or a truncated download, not a space export"
         )
     try:
@@ -170,6 +222,6 @@ def verify_native_zip(zip_path: Path) -> tuple[bool, str]:
     if missing:
         return True, (
             f"WARNING: valid ZIP but missing expected entries {missing} among "
-            f"{len(names)} entries — verify it imports before relying on it"
+            f"{len(names)} entries; verify it imports before relying on it"
         )
     return True, f"valid native export ({len(names)} entries)"

@@ -1,7 +1,7 @@
 # backup.py — Per-space Confluence backup via REST (streaming to disk)
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """BackupManager reads a single Confluence space through the REST API and
 streams it to disk: pages (storage body) + hierarchy, blog posts, attachments
@@ -16,16 +16,20 @@ parentId) are kept in RAM for the dependent phases.
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from requests.exceptions import RequestException
+
 from confluence_tool import __version__
-from confluence_tool.api_client import ConfluenceApiError, ConfluenceClient
+from confluence_tool.api_client import REQUEST_ERRORS, ConfluenceApiError, ConfluenceClient
 from confluence_tool.config import ConfluenceConfig
 from confluence_tool import manifest, native_export
 from confluence_tool.utils import (
     StreamingJsonArray,
     dir_size_bytes,
+    force_rmtree,
     format_size,
     sanitize_filename,
     save_json,
@@ -33,6 +37,9 @@ from confluence_tool.utils import (
 )
 
 logger = logging.getLogger("confluence_tool")
+
+# The name that backup_space gives a folder: <KEY>_<YYYYMMDD>_<HHMMSS>
+_BACKUP_NAME_RE = re.compile(r".+_\d{8}_\d{6}")
 
 
 class BackupManager:
@@ -118,8 +125,8 @@ class BackupManager:
             perms = self.client.paginate(f"/api/v2/spaces/{space_id}/permissions")
             save_json(perms, os.path.join(backup_dir, "permissions.json"))
             self._counts["permissions"] = len(perms)
-        except ConfluenceApiError as exc:
-            logger.warning("Could not read space permissions: %s", exc)
+        except REQUEST_ERRORS as exc:
+            self._record_gap("space permissions", exc)
 
     # ------------------------------------------------------------------
     # Pages + blog posts (streamed)
@@ -217,10 +224,14 @@ class BackupManager:
         if legacy:
             candidates.append(legacy)
 
+        lost: RequestException | None = None
         for url in candidates:
-            if self.client.download_file(url, dest):
-                return True
-        self._record_gap(f"file of attachment {att_id} on content {content_id}")
+            try:
+                if self.client.download_file(url, dest, att.get("fileSize")):
+                    return True
+            except RequestException as exc:
+                lost = exc
+        self._record_gap(manifest.attachment_gap(att_id, content_id), lost)
         return False
 
     # ------------------------------------------------------------------
@@ -282,7 +293,7 @@ class BackupManager:
                 if space_labels:
                     out.append({"contentType": "space", "contentId": space_id,
                                 "labels": space_labels})
-            except ConfluenceApiError as exc:
+            except REQUEST_ERRORS as exc:
                 self._record_gap("space labels", exc)
             for content_type, refs in (("pages", page_refs), ("blogposts", blog_refs)):
                 for ref in refs:
@@ -305,7 +316,7 @@ class BackupManager:
         try:
             space_props = self.client.paginate(f"/api/v2/spaces/{space_id}/properties")
             save_json(space_props, os.path.join(prop_dir, "space_properties.json"))
-        except ConfluenceApiError as exc:
+        except REQUEST_ERRORS as exc:
             self._record_gap("space properties", exc)
 
         path = os.path.join(prop_dir, "content_properties.json")
@@ -334,7 +345,7 @@ class BackupManager:
                     api_path = f"/rest/api/content/{cid}/restriction/byOperation"
                     try:
                         data = self.client.get(api_path)
-                    except ConfluenceApiError as exc:
+                    except REQUEST_ERRORS as exc:
                         self._record_gap(api_path, exc)
                         continue
                     if data:
@@ -416,13 +427,19 @@ class BackupManager:
         """
         try:
             yield from self.client.paginate_iter(path, params=params)
-        except ConfluenceApiError as exc:
+        except REQUEST_ERRORS as exc:
             self._record_gap(path, exc)
 
-    def _record_gap(self, what: str, exc: ConfluenceApiError | None = None) -> None:
-        """Remember something that could not be read, so the manifest can say so."""
+    def _record_gap(self, what: str, exc: Exception | None = None) -> None:
+        """Remember something that could not be read, so the manifest can say so.
+
+        After a lost connection Confluence has to answer something else before the
+        backup goes on. On a dead line it would wait for every remaining page.
+        """
         logger.warning("Could not read %s%s", what, f": {exc}" if exc else "")
         self._not_read.append(what)
+        if isinstance(exc, RequestException):
+            self.client.check_connection()
 
     def _tick(self, phase: str, count: int) -> None:
         """Log progress every 100 items so long phases show signs of life."""
@@ -456,17 +473,33 @@ def list_backups(backup_root: str) -> list[dict[str, Any]]:
     return out
 
 
-def cleanup_incomplete(backup_root: str) -> list[str]:
-    """Delete the directories of interrupted backups. Returns removed.
+def find_incomplete(backup_root: str) -> list[str]:
+    """Return the folders of interrupted backups.
 
-    Those have no readable manifest. A finished backup with gaps is kept: it
-    may be the only copy of everything else.
+    Those are named by this tool and have no manifest.json. Everything else in the
+    folder is somebody else's. A backup with gaps or with a damaged manifest is not
+    in the list: it may be the only copy of everything else.
     """
-    from confluence_tool.utils import force_rmtree
+    root = Path(backup_root)
+    if not root.is_dir():
+        return []
+    return [
+        str(d) for d in sorted(root.iterdir())
+        if d.is_dir() and _BACKUP_NAME_RE.fullmatch(d.name)
+        and not (d / manifest.MANIFEST_NAME).exists()
+    ]
 
+
+def cleanup_incomplete(backup_root: str, only: list[str] | None = None) -> list[str]:
+    """Delete the folders of interrupted backups. Returns the ones that are gone.
+
+    ``only`` limits this to the folders the user was shown. One that has turned up
+    since then belongs to a backup that is running now.
+    """
     removed: list[str] = []
-    for entry in list_backups(backup_root):
-        if not entry["finished"]:
-            force_rmtree(entry["dir"])
-            removed.append(entry["dir"])
+    for folder in find_incomplete(backup_root):
+        if only is None or folder in only:
+            force_rmtree(folder)
+            if not os.path.exists(folder):
+                removed.append(folder)
     return removed
