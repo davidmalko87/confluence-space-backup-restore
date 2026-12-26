@@ -1,7 +1,7 @@
 # export.py — CSV export and backup statistics/analysis
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Turn a backup directory into shareable CSVs and compute summary statistics
 for inspection. Read-only: never mutates a backup.

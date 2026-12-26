@@ -1,7 +1,7 @@
 # macros.py — Remap content-ID references in page bodies after restore
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """On restore, every page/blog post gets a NEW numeric content ID. Any body
 that references an OLD ID (links, include/excerpt-include macros, ID-rooted

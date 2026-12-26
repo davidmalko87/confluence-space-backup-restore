@@ -1,7 +1,7 @@
 # native_export.py — OPTIONAL best-effort native XML space export
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Trigger a native Confluence XML space export and download the resulting ZIP.
 

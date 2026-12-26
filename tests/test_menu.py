@@ -12,13 +12,24 @@ from tests.fake_confluence import FakeConfluence
 
 
 @pytest.fixture
-def run_menu(config: ConfluenceConfig, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
-    """Run the menu with these answers; every one of them has to be asked for."""
-    def run(*answers: str) -> None:
-        replies = iter(answers)
-        monkeypatch.setattr("builtins.input", lambda *_: next(replies))
+def run_menu(
+    config: ConfluenceConfig, monkeypatch: pytest.MonkeyPatch,
+) -> Callable[..., list[str]]:
+    """Run the menu with these answers; every one of them has to be asked for.
+
+    Returns the prompts.
+    """
+    def run(*answers: str) -> list[str]:
+        replies, prompts = iter(answers), []
+
+        def reply(prompt: str = "") -> str:
+            prompts.append(prompt)
+            return next(replies)
+
+        monkeypatch.setattr("builtins.input", reply)
         menu.run_menu(config)
         assert list(replies) == []
+        return prompts
     return run
 
 
@@ -67,7 +78,7 @@ def test_restore_that_goes_on_asks_no_confirmation(
     if old_state:  # up to 1.0.2 the state did not say which space it is for
         Path(folder, "restore_progress.json").write_text('{"completed_phases": ["space"]}')
     run_menu("2", "1", "DST", "", "", "0")  # the dry-run that the menu offers first
-    assert "Restore finished" in capsys.readouterr().out
+    assert "nothing was written" in capsys.readouterr().out
     assert len(wiki.in_space("DST")) == 1
     run_menu("2", "1", "DST", "n", "", "0")
     assert wiki.titled("DST", "One")
@@ -81,6 +92,87 @@ def test_restore_with_damaged_state_is_an_error(
     run_menu("2", "1", "DST", "n", "", "0")
     assert "id_maps.json" in capsys.readouterr().err
     assert len(wiki.in_space("DST")) == 1
+
+
+# ----------------------------------------------------------------------
+# 2) The preview, and the restore for real after it
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(("answers", "restored"), [
+    ([""], False), (["n"], False), (["No"], False), (["y", ""], True), (["YES", ""], True),
+    (["yess", "n"], False), (["ok", "y", ""], True),  # not understood, so it is asked again
+])
+def test_preview_is_followed_by_the_question_for_the_real_restore(
+    wiki: FakeConfluence, backup: Callable, run_menu: Callable, capsys: pytest.CaptureFixture,
+    answers: list[str], restored: bool,
+) -> None:
+    """Enter makes a preview only. It ended with "Restore finished.", and there was no space."""
+    wiki.add_page("SRC", "One", "<p>1</p>")
+    backup()
+    wiki.calls.clear()
+    run_menu("2", "1", "NEW", "", *answers, "0")
+    preview, _, rest = capsys.readouterr().out.partition("nothing was written")
+    assert rest and "Restore finished" not in preview
+    assert ("Restore finished" in rest) is restored
+    assert any(method != "GET" for method, _ in wiki.calls) is restored
+    assert bool(wiki.space("NEW")) is restored
+    assert not restored or wiki.titled("NEW", "One")
+
+
+@pytest.mark.parametrize(("answers", "restored"), [
+    (["n"], False), (["y", "WRONG"], False), (["y", "NEW", ""], True),
+])
+def test_restore_after_the_preview_has_to_be_confirmed_like_any_other(
+    wiki: FakeConfluence, backup: Callable, config: ConfluenceConfig,
+    monkeypatch: pytest.MonkeyPatch, answers: list[str], restored: bool,
+) -> None:
+    """While the user reads the preview, somebody can create a space with this key."""
+    replies = iter(["2", "1", "NEW", "", "y", *answers, "0"])
+
+    def reply(prompt: str = "") -> str:
+        if "for real" in prompt:
+            wiki.add_space("NEW")
+        return next(replies)
+
+    wiki.add_page("SRC", "One", "<p>1</p>")
+    backup()
+    monkeypatch.setattr("builtins.input", reply)
+    menu.run_menu(config)
+    assert list(replies) == []
+    assert len(wiki.in_space("NEW")) == (2 if restored else 1)
+
+
+def test_preview_that_finds_a_problem_says_so_and_still_offers_the_restore(
+    wiki: FakeConfluence, backup: Callable, run_menu: Callable, capsys: pytest.CaptureFixture,
+) -> None:
+    wiki.add_attachment(wiki.add_page("SRC", "One"), "a.txt", b"data")
+    [file] = Path(backup(), "attachments").rglob("*a.txt")
+    file.write_bytes(b"da")
+    assert any("for real" in prompt for prompt in run_menu("2", "1", "NEW", "", "", "0"))
+    shown = capsys.readouterr()
+    assert "nothing was written" in shown.out and "not bring everything back" in shown.out
+    assert wiki.space("NEW") is None
+    run_menu("2", "1", "NEW", "", "y", "", "0")
+    assert "Not everything was restored" in capsys.readouterr().err
+    assert wiki.titled("NEW", "One")
+
+
+@pytest.mark.parametrize("problem", ["exists", "lost", "damaged"])
+def test_preview_that_did_not_get_through_offers_no_restore(
+    wiki: FakeConfluence, backup: Callable, run_menu: Callable, capsys: pytest.CaptureFixture,
+    problem: str,
+) -> None:
+    folder = backup()
+    if problem == "exists":
+        wiki.add_space("NEW")
+    elif problem == "lost":
+        wiki.fail("GET", "/api/v2/spaces$", drop=True, times=99)
+    else:
+        Path(folder, "labels.json").write_text("[{")  # read in the middle of the restore
+    assert not any("for real" in prompt for prompt in run_menu("2", "1", "NEW", "", "", "0"))
+    shown = capsys.readouterr()
+    assert "preview" in shown.err
+    assert "Restore finished" not in shown.out and "[OK]" not in shown.out
 
 
 # ----------------------------------------------------------------------

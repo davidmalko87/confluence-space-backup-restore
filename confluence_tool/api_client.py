@@ -1,7 +1,7 @@
 # api_client.py — HTTP client for the Confluence REST API
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """ConfluenceClient wraps a requests.Session with exponential backoff, 429
 rate-limit handling (Retry-After), cursor pagination (v2) and offset pagination

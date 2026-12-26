@@ -1,7 +1,7 @@
 # cli.py — Command-line entry point (interactive menu + argparse automation)
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """Entry point. With no actionable flags it launches the interactive menu;
 with flags it runs non-interactively for automation/CI.

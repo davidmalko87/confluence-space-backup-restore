@@ -1,7 +1,7 @@
 # restore.py — Phased restore of a backed-up space into a NEW Confluence space
 # Author: David Malko
-# Date: 2026-12-25
-# Version: 1.0.3
+# Date: 2026-12-26
+# Version: 1.0.4
 
 """RestoreManager rebuilds a backed-up space via the REST API, in dependency
 order, with resumable progress and a dry-run preview.
@@ -25,7 +25,8 @@ A private page or blog post is limited right after it is created, before the nex
 one, and not in the last phase.
 
 Every finished item is recorded. A second run skips those and tries the rest
-again, and ``restore`` returns True only when nothing is left.
+again, and ``restore`` returns True only when nothing is left and the backup itself
+has no gaps.
 
 Fidelity is content-faithful, not forensic: original author/created-date and
 version history CANNOT be set via the API (see README). Original author + date
@@ -113,6 +114,8 @@ class RestoreManager:
         self._created_now: set[str] = set()
         # Items per phase that this run could not restore.
         self._not_restored: dict[str, int] = {}
+        # True if the last run went through all phases, whatever is missing afterwards.
+        self.finished = False
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -128,10 +131,10 @@ class RestoreManager:
     ) -> bool:
         """Restore a backup into ``target_key``.
 
-        Returns True if everything in the backup is restored, by this run or an
-        earlier one. Returns False if something is missing (the log says what
-        and why) or if the restore was refused, e.g. because the target space
-        already exists and ``overwrite`` is False.
+        Returns True if everything is restored, by this run or an earlier one.
+        Returns False if something is missing, also in the backup itself (the log
+        says what and why), or if the restore was refused, e.g. because the target
+        space already exists and ``overwrite`` is False.
         """
         try:
             return self._restore(Path(backup_dir), target_key, target_name, overwrite)
@@ -157,6 +160,7 @@ class RestoreManager:
         self, bdir: Path, target_key: str, target_name: str | None, overwrite: bool
     ) -> bool:
         """Run all phases; see ``restore``."""
+        self.finished = False
         man = manifest.read(bdir)
         if man is None:
             raise RestoreError(f"no readable manifest.json in {bdir}; not a finished backup.")
@@ -223,7 +227,7 @@ class RestoreManager:
         self._run_phase("pages", lambda: self._restore_pages(pages))
         self._run_phase("blogposts", lambda: self._restore_blogposts(blogposts))
         self._run_phase("remap", lambda: self._remap_bodies(pages, blogposts))
-        self._run_phase("attachments", lambda: self._restore_attachments(bdir))
+        self._run_phase("attachments", lambda: self._restore_attachments(bdir, man))
         self._run_phase("comments", lambda: self._restore_comments(bdir))
         self._run_phase("labels", lambda: self._restore_labels(bdir))
         self._run_phase("properties", lambda: self._restore_properties(
@@ -231,14 +235,28 @@ class RestoreManager:
         self._run_phase("restrictions", self._finish_restrictions)
 
         self._note_unrestorable(bdir)
+        self.finished = True
         if self._not_restored:
-            logger.warning("Restore finished, but not restored:")
+            logger.warning(
+                "%s:", "A restore would leave out" if self.dry_run
+                else "Restore finished, but not restored",
+            )
             for phase, count in self._not_restored.items():
                 logger.warning("  %d %s", count, phase)
             logger.warning(
-                "The reasons are above. Run the same restore again to retry: finished "
-                "items are skipped."
+                "The reasons are above.%s", "" if self.dry_run
+                else " The same command tries again what another run can still restore, and "
+                     "skips finished items.",
             )
+        if self._not_read:
+            logger.warning("The backup itself lacks what could not be read when it was made:")
+            for gap in manifest.sum_up_gaps(self._not_read):
+                logger.warning("  %s", gap)
+            logger.warning(
+                "Another run can't bring that back. If the source space still exists, make a "
+                "new backup."
+            )
+        if self._not_restored or self._not_read:
             return False
         logger.info("Restore %s.", "preview complete" if self.dry_run else "complete")
         return True
@@ -825,13 +843,19 @@ class RestoreManager:
     # Phase 5 — attachments
     # ------------------------------------------------------------------
 
-    def _restore_attachments(self, bdir: Path) -> int:
+    def _restore_attachments(self, bdir: Path, man: dict[str, Any]) -> int:
         """Upload backed-up attachment binaries to their restored content.
 
-        Returns the number of attachments that failed to upload.
+        A file that isn't what the backup has saved is left out: half a contract in
+        Confluence would pass for the whole one.
+
+        Returns the number of attachments that could not be uploaded. The ones that the
+        backup itself lacks are not among them, because no other run can bring them.
         """
         records = self._load(bdir, "attachments.json", default=[])
         att_root = bdir / "attachments"
+        # By "attachments/1003/att7", because the name behind the ids can change.
+        listed = {entry.get("path", "").split("_", 1)[0]: entry for entry in man.get("files") or []}
         failures = 0
         for rec in records:
             old_cid = str(rec.get("contentId"))
@@ -839,7 +863,19 @@ class RestoreManager:
             att = rec.get("attachment", {})
             att_id = str(att.get("id", ""))
             marker = f"{old_cid}:{att_id}"
+            gap = manifest.attachment_gap(att_id, old_cid)
             if self._progress.is_item_done("attachments", marker):
+                self._not_read.discard(gap)  # somebody has added the file to the backup
+                continue
+            filename = att.get("title") or f"{att_id}.bin"
+            title = self._titles.get(f"{kind}:{old_cid}", old_cid)
+            local, problem = _find_file(
+                att_root / old_cid, att, listed.get(f"attachments/{old_cid}/{att_id}"))
+            if local is None and gap in self._not_read:
+                # Not a failure of this run, and listed at the end with the other gaps.
+                logger.warning("Attachment '%s' (%s) of %s '%s' can't be restored: it could not "
+                               "be read when this backup was made", filename, att_id, kind[:-1],
+                               title)
                 continue
             new_cid = self._progress.get_new_id(kind, old_cid)
             if not new_cid:
@@ -847,18 +883,16 @@ class RestoreManager:
                                kind, old_cid, att_id)
                 failures += 1
                 continue
-            filename = att.get("title") or f"{att_id}.bin"
-            # Only the id is reliable: the name on disk may be cleaned up or cut.
-            local = next((att_root / old_cid).glob(f"{att_id}_*"), None)
-            if local is None:
-                logger.warning("Attachment '%s' (%s) of %s %s is missing in the backup",
-                               filename, att_id, kind[:-1], old_cid)
+            if problem:
+                logger.warning("Attachment '%s' (%s) of %s '%s' can't be restored: %s",
+                               filename, att_id, kind[:-1], title, problem)
                 failures += 1
                 continue
             if self.dry_run:
                 logger.info("[DRY] would upload attachment '%s' to %s %s",
                             filename, kind[:-1], new_cid)
                 self._progress.mark_item_done("attachments", marker)
+                self._not_read.discard(gap)
                 continue
             try:
                 self._become_editor(f"{kind}:{old_cid}")
@@ -867,6 +901,7 @@ class RestoreManager:
                     str(local), filename=filename,
                 )
                 self._progress.mark_item_done("attachments", marker)
+                self._not_read.discard(gap)
             except (ConfluenceApiError, OSError) as exc:  # a lost connection is an OSError
                 # It counts for this file only: one that can't be read or is too big for
                 # the network must not keep the rest from being restored. On a dead line
@@ -1298,6 +1333,53 @@ def _stored_format(contents: list[dict[str, Any]]) -> str | None:
             if body_format in (content.get("body") or {}):
                 return body_format
     return None
+
+
+def _find_file(
+    folder: Path, attachment: dict[str, Any], entry: dict[str, Any] | None
+) -> tuple[Path | None, str]:
+    """Return the file of an attachment, and what is wrong with it ("" if nothing is).
+
+    Only the id is reliable: the name on disk may be cleaned up or cut. If several files
+    have it, such as a damaged one that was kept next to its intact copy, one that fits
+    is taken.
+
+    Args:
+        folder: The folder of the page in the backup.
+        attachment: What Confluence said about it when the backup was made.
+        entry: What the manifest says about its file. It is None for a file that was added
+            by hand, and for one called *.log in a backup from before 1.0.3.
+    """
+    att_id = str(attachment.get("id", ""))
+    where = f"attachments/{folder.name}"
+    files = sorted(file for file in folder.glob(f"{att_id}_*") if file.is_file())
+    problems = []
+    for file in files:
+        problem = _file_problem(file, attachment, entry)
+        if not problem:
+            return file, ""
+        problems.append(f"its file {where}/{file.name} {problem}")
+    if problems:
+        return files[0], problems[0]
+    path = entry.get("path") if entry else f"{where}/{att_id}_*"
+    return None, f"its file {path} is missing in the backup"
+
+
+def _file_problem(file: Path, attachment: dict[str, Any], entry: dict[str, Any] | None) -> str:
+    """Say why a file can't be the one that Confluence had, or return ""."""
+    try:
+        size = file.stat().st_size
+        if entry is not None and size != entry.get("size"):
+            return f"has {size} bytes instead of {entry.get('size')}"
+        if entry is not None and manifest.sha256_file(file) != entry.get("sha256"):
+            return "has another SHA-256 than in manifest.json"
+        # Versions before 1.0.3 saved a wrong download, too, with the checksum it had.
+        reported = attachment.get("fileSize")
+        if reported and size != reported:
+            return f"has {size} bytes instead of the {reported} that Confluence reported"
+    except OSError as exc:
+        return f"can't be read: {exc}"
+    return ""
 
 
 def _is_refusal(problem: object) -> bool:

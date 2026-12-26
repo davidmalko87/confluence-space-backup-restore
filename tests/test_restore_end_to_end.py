@@ -835,6 +835,116 @@ def test_file_that_can_not_be_read_does_not_block_the_rest(
 
 
 # ----------------------------------------------------------------------
+# A file in the backup folder that is not what the backup has saved
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(("damage", "problem"), [
+    (lambda file: file.write_bytes(b"01234"), "5 bytes instead of 10"),
+    (lambda file: file.write_bytes(b"x" * 10), "SHA-256"),
+    (lambda file: file.write_bytes(b""), "0 bytes instead of 10"),
+    (lambda file: file.unlink(), "missing"),
+], ids=["cut", "changed", "emptied", "gone"])
+def test_damaged_file_is_named_and_not_uploaded(
+    busy: FakeConfluence, backup: Callable, run_cli: Callable, caplog: pytest.LogCaptureFixture,
+    damage: Callable, problem: str,
+) -> None:
+    """Half a file went to Confluence, and the restore called itself complete."""
+    busy.add_attachment(busy.titled("SRC", "Two")["id"], "report.pdf", b"0123456789")
+    folder = backup()
+    [file] = Path(folder, "attachments").rglob("*_report.pdf")
+    damage(file)
+    args = ("--restore", folder, "--target-key", "DST")
+    for options, summary in ((["--dry-run"], "A restore would leave out:"),
+                             ([], "Restore finished, but not restored:")):
+        caplog.clear()
+        assert run_cli(*args, *options) == 1
+        [warning] = [m for m in caplog.messages if "report.pdf" in m]
+        assert "'Two'" in warning and problem in warning
+        assert f"attachments/{file.parent.name}/{file.name}" in warning  # where it belongs
+        assert summary in caplog.messages and "  1 attachments\n" in caplog.text
+        assert "Restore complete" not in caplog.text
+    assert_two_is_complete(busy)  # with two.txt, but without report.pdf
+    file.write_bytes(b"0123456789")
+    assert run_cli(*args) == 0
+    files = {a["title"]: busy.files[a["id"]] for a in busy.titled("DST", "Two")["attachments"]}
+    assert files == {"two.txt": b"2", "report.pdf": b"0123456789"}
+
+
+def test_intact_file_is_found_next_to_a_damaged_one(
+    busy: FakeConfluence, backup: Callable, restore: Callable,
+) -> None:
+    """Both have the id in their name, and so has the folder of an unpacked archive."""
+    busy.add_attachment(busy.titled("SRC", "Two")["id"], "report.pdf", b"0123456789")
+    folder = backup()
+    [file] = Path(folder, "attachments").rglob("*_report.pdf")
+    att_id = file.name.split("_")[0]
+    file.with_name(f"{att_id}_a damaged copy.pdf").write_bytes(b"01234")
+    file.with_name(f"{att_id}_an unpacked folder").mkdir()
+    assert restore(folder) is True
+    files = {a["title"]: busy.files[a["id"]] for a in busy.titled("DST", "Two")["attachments"]}
+    assert files == {"two.txt": b"2", "report.pdf": b"0123456789"}
+
+
+def test_file_that_was_added_to_the_backup_by_hand_closes_the_gap(
+    busy: FakeConfluence, backup: Callable, restore: Callable, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """It was uploaded, but every run still said that the backup lacks it."""
+    two = busy.titled("SRC", "Two")["id"]
+    lost = busy.add_attachment(two, "lost.pdf", b"0123456789")
+    busy.fail("GET", f"/{lost}/download$", status=403, times=99)
+    folder = backup()
+    Path(folder, "attachments", two, f"{lost}_lost.pdf").write_bytes(b"0123456789")
+    for dry_run in (True, False, False):  # the last run finds everything done
+        caplog.clear()
+        assert restore(folder, dry_run=dry_run) is True
+        assert "The backup itself" not in caplog.text
+    assert "lost.pdf" in [a["title"] for a in busy.titled("DST", "Two")["attachments"]]
+
+
+def test_file_that_can_not_be_compared_does_not_block_the_rest(
+    busy: FakeConfluence, backup: Callable, restore: Callable, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(_: Path) -> str:
+        raise PermissionError(13, "Permission denied")
+
+    folder = backup()
+    with monkeypatch.context() as patch:
+        patch.setattr("confluence_tool.manifest.sha256_file", refuse)
+        assert restore(folder) is False
+    assert "Permission denied" in caplog.text and "  1 attachments\n" in caplog.text
+    assert len(busy.titled("DST", "Two")["footer-comments"]) == 1
+    assert restore(folder) is True
+    assert_two_is_complete(busy)
+
+
+def test_file_under_another_name_is_compared_all_the_same(
+    busy: FakeConfluence, backup: Callable, restore: Callable,
+) -> None:
+    """Another disk may take the name only in another form. The id in front of it stays."""
+    folder = backup()
+    [file] = Path(folder, "attachments").rglob("*_two.txt")
+    file = file.rename(file.with_name(file.name.replace("two", "TWO_")))
+    file.write_bytes(b"3")
+    assert restore(folder) is False
+    file.write_bytes(b"2")
+    assert restore(folder) is True
+    assert_two_is_complete(busy)
+
+
+def test_file_that_1_0_2_left_out_of_the_manifest_is_uploaded(
+    wiki: FakeConfluence, backup: Callable, restore: Callable,
+) -> None:
+    """It took a *.log for a log of its own, so there is nothing to compare the file with."""
+    wiki.add_attachment(wiki.add_page("SRC", "One"), "catalina.log", b"ERROR")
+    folder = backup()
+    as_made_by_1_0_2(folder)
+    assert restore(folder) is True
+    [att] = wiki.titled("DST", "One")["attachments"]
+    assert (att["title"], wiki.files[att["id"]]) == ("catalina.log", b"ERROR")
+
+
+# ----------------------------------------------------------------------
 # Confluence takes the same comment twice, so the restore has to be careful
 # ----------------------------------------------------------------------
 
@@ -1229,6 +1339,63 @@ def test_failed_space_lookup_does_not_count_as_a_free_key(
 
 
 # ----------------------------------------------------------------------
+# A backup with gaps: everything else comes back, but that is not all
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(("path", "lacks"), [
+    (r"/pages/\d+/footer-comments$", "comments of 4 page(s) or blog post(s)"),
+    (r"/pages/\d+/inline-comments$", "inline comments of 4 page(s) or blog post(s)"),
+    (r"/pages/\d+/labels$", "labels of 4 page(s) or blog post(s)"),
+    (r"/pages/\d+/properties$", "properties of 4 page(s) or blog post(s)"),
+    (r"/pages/\d+/attachments$", "attachments of 4 page(s) or blog post(s)"),
+    ("/restriction/byOperation$", "restrictions of 4 page(s) or blog post(s)"),
+    ("/download$", "1 attachment(s)"),
+    (r"/spaces/\d+/permissions$", "space permissions"),
+    (r"/spaces/\d+/labels$", "space labels"),
+    (r"/spaces/\d+/properties$", "space properties"),
+])
+def test_gap_in_the_backup_is_in_the_last_lines(
+    busy: FakeConfluence, backup: Callable, run_cli: Callable, caplog: pytest.LogCaptureFixture,
+    path: str, lacks: str,
+) -> None:
+    """The restore ended with "Restore complete." and exit code 0, whatever the backup lacked."""
+    busy.fail("GET", path, status=403, times=99)
+    folder = backup()
+    busy.failures.clear()
+    caplog.set_level(logging.INFO, logger="confluence_tool")
+    for options in (["--dry-run"], [], []):  # no later run can do better
+        caplog.clear()
+        assert run_cli("--restore", folder, "--target-key", "DST", *options) == 1
+        head, what, advice = caplog.messages[-3:]
+        assert head.startswith("The backup itself lacks")
+        assert what == f"  {lacks}"
+        assert "Another run" in advice and "new backup" in advice
+        assert "complete" not in caplog.text
+        assert "not restored:" not in caplog.text and "leave out" not in caplog.text
+    assert len(busy.in_space("DST")) == 4
+
+
+def test_file_that_the_backup_lacks_is_counted_once(
+    busy: FakeConfluence, backup: Callable, restore: Callable, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its page is missing at first as well. That is a failure, which a later run repairs."""
+    lost = busy.add_attachment(busy.titled("SRC", "Two")["id"], "lost.pdf", b"1")
+    busy.fail("GET", f"/{lost}/download$", status=403, times=99)
+    folder = backup()
+    caplog.clear()
+    busy.fail("POST", "/pages$", contains='"Two"', status=403)
+    assert restore(folder) is False
+    assert "  1 attachments\n" in caplog.text  # two.txt, which has to wait for the page
+    assert "  1 attachment(s)\n" in caplog.text
+    caplog.clear()
+    assert restore(folder) is False
+    assert [m for m in caplog.messages if "'lost.pdf'" in m and "'Two'" in m]
+    assert "not restored:" not in caplog.text
+    assert "  1 attachment(s)\n" in caplog.text
+    assert_two_is_complete(busy)
+
+
+# ----------------------------------------------------------------------
 # What was private stays private
 # ----------------------------------------------------------------------
 
@@ -1564,7 +1731,7 @@ def test_page_that_may_have_been_private_is_named(
     wiki.fail("GET", f"/{secret}/restriction/byOperation$", status=403)
     folder = backup()
     caplog.clear()
-    assert restore(folder, dry_run=dry_run) is True
+    assert restore(folder, dry_run=dry_run) is False
     assert [m for m in caplog.messages if "may view" in m and "'Secret'" in m]
     assert "'Source Home'" not in caplog.text
 
