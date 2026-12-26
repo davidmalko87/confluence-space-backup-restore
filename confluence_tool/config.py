@@ -1,7 +1,7 @@
 # config.py — Load and validate configuration from .env
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Configuration loader for the Confluence Space Backup & Restore Tool.
 
@@ -59,8 +59,12 @@ class ConfluenceConfig:
         if not self.confluence_url:
             errors.append("CONFLUENCE_URL is required (e.g. https://you.atlassian.net/wiki)")
         else:
-            self.confluence_url = self.confluence_url.rstrip("/")
-            if not self.confluence_url.endswith("/wiki"):
+            self.confluence_url = self.confluence_url.strip().rstrip("/")
+            if not self.confluence_url.lower().startswith(("https://", "http://")):
+                errors.append("CONFLUENCE_URL must start with https:// or http://")
+            if "/wiki/" in self.confluence_url:
+                errors.append("CONFLUENCE_URL must end with /wiki, without the address of a page")
+            elif not self.confluence_url.endswith("/wiki"):
                 # The v2/v1 API lives under /wiki; add it so callers needn't.
                 self.confluence_url = self.confluence_url + "/wiki"
 
@@ -72,6 +76,16 @@ class ConfluenceConfig:
 
         if self.page_size < 1 or self.page_size > 250:
             errors.append("PAGE_SIZE must be between 1 and 250")
+        if self.max_retries < 1:
+            errors.append("MAX_RETRIES must be 1 or more; it counts the first attempt, too")
+        if self.read_timeout < 0:
+            errors.append("READ_TIMEOUT must be 0 (no timeout) or more")
+        if not 0 <= self.api_delay < float("inf"):
+            errors.append("API_DELAY must be 0 or more")
+        if self.chunk_size < 1:
+            errors.append("CHUNK_SIZE must be 1 or more")
+        if self.native_export_timeout < 1:
+            errors.append("NATIVE_EXPORT_TIMEOUT must be 1 or more")
 
         if self.body_format not in ("storage", "atlas_doc_format"):
             errors.append("BODY_FORMAT must be 'storage' or 'atlas_doc_format'")
@@ -115,20 +129,25 @@ def load_config(env_path: str | None = None) -> ConfluenceConfig:
         sys.exit(1)
 
     load_dotenv(dotenv_path)
+    errors: list[str] = []
 
     def _bool(key: str, default: bool = True) -> bool:
         return os.getenv(key, str(default)).strip().lower() in ("true", "1", "yes")
 
     def _int(key: str, default: int) -> int:
+        value = os.getenv(key, "").strip()
         try:
-            return int(os.getenv(key, str(default)))
+            return int(value) if value else default
         except ValueError:
+            errors.append(f"{key} must be a whole number, not '{value}'")
             return default
 
     def _float(key: str, default: float) -> float:
+        value = os.getenv(key, "").strip()
         try:
-            return float(os.getenv(key, str(default)))
+            return float(value) if value else default
         except ValueError:
+            errors.append(f"{key} must be a number like 0.5, not '{value}'")
             return default
 
     config = ConfluenceConfig(
@@ -153,7 +172,7 @@ def load_config(env_path: str | None = None) -> ConfluenceConfig:
         native_export_timeout=_int("NATIVE_EXPORT_TIMEOUT", 1800),
     )
 
-    errors = config.validate()
+    errors += config.validate()
     if errors:
         print("[!] Configuration errors:")
         for err in errors:

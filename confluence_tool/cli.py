@@ -1,12 +1,13 @@
 # cli.py — Command-line entry point (interactive menu + argparse automation)
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Entry point. With no actionable flags it launches the interactive menu;
 with flags it runs non-interactively for automation/CI.
 
-Exit codes:  0 = success · 1 = failure · 2 = bad/insufficient arguments.
+Exit codes:  0 = success · 1 = failure, or a backup or restore with something
+missing · 2 = bad/insufficient arguments.
 """
 
 import argparse
@@ -14,7 +15,7 @@ import sys
 from pathlib import Path
 
 from confluence_tool import __version__
-from confluence_tool.api_client import ConfluenceClient
+from confluence_tool.api_client import ConfluenceApiError, ConfluenceClient
 from confluence_tool.auth import build_session
 from confluence_tool.config import ConfluenceConfig, load_config
 from confluence_tool.utils import setup_logging
@@ -55,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--native-export", action="store_true",
                         help="Also attempt a native XML export (best-effort, undocumented)")
     parser.add_argument("--no-attachments", action="store_true",
-                        help="Skip attachment binaries during backup")
+                        help="Skip attachments (index and binaries) during backup")
     parser.add_argument("--include-versions", action="store_true",
                         help="Save page version metadata sidecar during backup")
     return parser
@@ -71,17 +72,39 @@ def _apply_overrides(config: ConfluenceConfig, args: argparse.Namespace) -> None
         config.include_versions = True
 
 
+def _has_operator() -> bool:
+    """True if there is a terminal on which somebody can answer.
+
+    On Windows isatty() also says yes to the null device, which schedulers and CI
+    agents use as stdin. Only a real console has a console mode.
+    """
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import msvcrt
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (AttributeError, OSError, ValueError):
+        return True  # the console of an IDE, which is no file: better ask
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())))
+
+
 def confirm_overwrite(target_key: str) -> bool:
     """Require the operator to type the space key to authorize an overwrite.
 
     Non-interactive sessions (no TTY) treat the explicit --overwrite flag as the
     authorization, so automation isn't blocked.
     """
-    if not sys.stdin.isatty():
+    if not _has_operator():
         print(f"[INFO] Non-interactive: honoring --overwrite for '{target_key}'.")
         return True
     print(f"[!] This will modify the EXISTING space '{target_key}'.")
-    typed = input(f"    Type the space key '{target_key}' to confirm: ").strip()
+    try:
+        typed = input(f"    Type the space key '{target_key}' to confirm: ").strip()
+    except EOFError:  # Ctrl+D or Ctrl+Z means no
+        return False
     return typed == target_key
 
 
@@ -91,6 +114,13 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.env)
     _apply_overrides(config, args)
     logger = setup_logging(log_dir=config.backup_root)
+
+    # An unset variable in a cron line must not pass for "nothing to do".
+    for flag in ("validate", "export_csv", "backup", "restore"):
+        value = getattr(args, flag)
+        if value is not None and not value.replace(",", " ").strip():
+            logger.error("--%s needs a value", flag.replace("_", "-"))
+            return 2
 
     # Actions that need no live connection.
     if args.list:
@@ -105,20 +135,30 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Backup integrity: %s", "OK" if ok else "FAILED")
         return 0 if ok else 1
     if args.export_csv:
-        from confluence_tool.export import export_backup_to_csv
-        written = export_backup_to_csv(args.export_csv)
+        from confluence_tool.export import ExportError, export_backup_to_csv
+        try:
+            written = export_backup_to_csv(args.export_csv)
+        except (ExportError, OSError) as exc:
+            logger.error("Export failed: %s", exc)
+            return 1
         for name, rows in written.items():
             logger.info("  %s: %d rows", name, rows)
         return 0
 
     # Actions that need a connection.
     if args.backup:
+        from confluence_tool import manifest
         from confluence_tool.backup import BackupManager
         client = build_client(config)
         manager = BackupManager(client, config)
         ok_all = True
         for key in [k.strip() for k in args.backup.split(",") if k.strip()]:
-            if manager.backup_space(key) is None:
+            try:
+                backup_dir = manager.backup_space(key)
+            except (ConfluenceApiError, OSError) as exc:  # a lost connection is an OSError
+                logger.error("Backup of '%s' failed: %s", key, exc)
+                backup_dir = None
+            if backup_dir is None or not manifest.is_complete(Path(backup_dir)):
                 ok_all = False
         return 0 if ok_all else 1
 

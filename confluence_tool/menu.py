@@ -1,7 +1,7 @@
 # menu.py — Interactive CLI menu (organized into sections)
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """The interactive front-end. Mirrors the sibling Jira tool's UX: three labelled
 sections, "Press Enter to return to menu" pauses, and 'b' to go back from a
@@ -12,11 +12,17 @@ import logging
 from pathlib import Path
 
 from confluence_tool import __version__, manifest
-from confluence_tool.api_client import ConfluenceApiError, ConfluenceClient
+from confluence_tool.api_client import REQUEST_ERRORS, ConfluenceApiError, ConfluenceClient
 from confluence_tool.auth import build_session
-from confluence_tool.backup import BackupManager, cleanup_incomplete, list_backups
+from confluence_tool.backup import (
+    BackupManager,
+    cleanup_incomplete,
+    find_incomplete,
+    list_backups,
+)
 from confluence_tool.config import ConfluenceConfig
-from confluence_tool.export import export_backup_to_csv, get_backup_statistics
+from confluence_tool.export import ExportError, export_backup_to_csv, get_backup_statistics
+from confluence_tool.progress import RestoreError
 from confluence_tool.restore import RestoreManager
 from confluence_tool.utils import format_size, info, ok, warn, error, print_kv, section
 
@@ -104,11 +110,13 @@ def _menu_backup(config: ConfluenceConfig, client: ConfluenceClient | None) -> N
     for key in [k.strip() for k in raw.split(",") if k.strip()]:
         try:
             result = manager.backup_space(key)
-            if result:
+            if result and not manifest.is_complete(Path(result)):
+                warn(f"Backed up '{key}' with gaps (see above) -> {result}")
+            elif result:
                 ok(f"Backed up '{key}' -> {result}")
             else:
                 error(f"Backup failed for '{key}'.")
-        except ConfluenceApiError as exc:
+        except (ConfluenceApiError, OSError) as exc:  # a lost connection is an OSError
             error(f"Backup error for '{key}': {exc}")
     _pause()
 
@@ -126,10 +134,17 @@ def _menu_restore(config: ConfluenceConfig, client: ConfluenceClient | None) -> 
         return
     dry = input("  Dry-run preview first? [Y/n]: ").strip().lower() != "n"
 
+    manager = RestoreManager(client, config, dry_run=dry)
     overwrite = False
     if not dry:
         # Detect an existing target to decide whether overwrite confirmation is needed.
-        existing = _space_exists(client, target_key)
+        # A restore that only has to go on needs none.
+        try:
+            existing = not manager.is_under_way(backup_dir) and _space_exists(client, target_key)
+        except (RestoreError, *REQUEST_ERRORS) as exc:
+            error(f"Restore error: {exc}")
+            _pause()
+            return
         if existing:
             warn(f"Space '{target_key}' already exists.")
             if input("  Restore INTO it (overwrite)? [y/N]: ").strip().lower() == "y":
@@ -141,10 +156,9 @@ def _menu_restore(config: ConfluenceConfig, client: ConfluenceClient | None) -> 
             else:
                 return
 
-    manager = RestoreManager(client, config, dry_run=dry)
     try:
         success = manager.restore(backup_dir, target_key, overwrite=overwrite)
-        ok("Restore finished.") if success else error("Restore failed (see log).")
+        ok("Restore finished.") if success else error("Not everything was restored (see above).")
     except ConfluenceApiError as exc:
         error(f"Restore error: {exc}")
     _pause()
@@ -168,7 +182,12 @@ def _menu_export_csv(config: ConfluenceConfig) -> None:
     backup_dir = _select_backup(config.backup_root)
     if not backup_dir:
         return
-    written = export_backup_to_csv(backup_dir)
+    try:
+        written = export_backup_to_csv(backup_dir)
+    except (ExportError, OSError) as exc:
+        error(f"Export failed: {exc}")
+        _pause()
+        return
     ok(f"CSV written to {backup_dir}/csv_export:")
     for name, rows in written.items():
         print(f"    {name}: {rows} rows")
@@ -179,7 +198,12 @@ def _menu_inspect(config: ConfluenceConfig) -> None:
     backup_dir = _select_backup(config.backup_root)
     if not backup_dir:
         return
-    stats = get_backup_statistics(backup_dir)
+    try:
+        stats = get_backup_statistics(backup_dir)
+    except ExportError as exc:
+        error(str(exc))
+        _pause()
+        return
     section(f"Backup: {stats['space_key']}")
     rows = [
         ("Created", stats["created"]),
@@ -205,17 +229,22 @@ def _menu_test_connection(client: ConfluenceClient | None) -> None:
     section("Connection test")
     try:
         user = client.get("/rest/api/user/current")
-        ok(f"1/3 Authenticated as: {user.get('displayName', '(unknown)')}")
-    except ConfluenceApiError as exc:
+    except REQUEST_ERRORS as exc:
         error(f"1/3 Auth failed: {exc}")
         _pause()
         return
+    if not user.get("accountId"):
+        # What an expired cookie gets: an answer, but as an anonymous visitor.
+        error("1/3 Auth failed: Confluence does not know this login. Check .env.")
+        _pause()
+        return
+    ok(f"1/3 Authenticated as: {user.get('displayName', '(unknown)')}")
     try:
         spaces = client.get("/api/v2/spaces", params={"limit": 5}).get("results", [])
         ok(f"2/3 Read access OK ({len(spaces)} space(s) visible in sample).")
         for sp in spaces:
             print(f"      - {sp.get('key')}: {sp.get('name')}")
-    except ConfluenceApiError as exc:
+    except REQUEST_ERRORS as exc:
         error(f"2/3 Space listing failed: {exc}")
         _pause()
         return
@@ -245,13 +274,24 @@ def _menu_show_config(config: ConfluenceConfig) -> None:
 
 
 def _menu_cleanup(config: ConfluenceConfig) -> None:
-    removed = cleanup_incomplete(config.backup_root)
-    if removed:
-        ok(f"Removed {len(removed)} incomplete backup(s):")
-        for path in removed:
-            print(f"    - {path}")
-    else:
+    """List the folders of interrupted backups and delete them after a yes."""
+    folders = find_incomplete(config.backup_root)
+    if not folders:
         info("No incomplete backups found.")
+        _pause()
+        return
+    print(f"  Folders of interrupted backups (no manifest.json): {len(folders)}")
+    for path in folders:
+        print(f"    - {path}")
+    warn("A backup that is still running looks the same.")
+    if input("  Delete all of them? [y/N]: ").strip().lower() != "y":
+        print("  Nothing was deleted.")
+        return
+    removed = cleanup_incomplete(config.backup_root, only=folders)
+    ok(f"Deleted {len(removed)} incomplete backup(s).")
+    for path in folders:
+        if path not in removed:
+            warn(f"Could not delete, or no longer incomplete: {path}")
     _pause()
 
 
@@ -295,8 +335,8 @@ def _space_exists(client: ConfluenceClient, key: str) -> bool:
     try:
         data = client.get("/api/v2/spaces", params={"keys": key, "limit": 1})
         return bool(data.get("results"))
-    except ConfluenceApiError:
-        return False
+    except REQUEST_ERRORS:
+        return False  # the restore looks again and reports the error
 
 
 def _mask(secret: str) -> str:

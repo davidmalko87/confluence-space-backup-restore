@@ -1,7 +1,7 @@
 # utils.py — Shared utilities for Confluence Space Backup & Restore Tool
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Shared helpers: logging, JSON I/O (incl. streaming writes), filename
 sanitization, cross-version rmtree, storage-format text extraction, and
@@ -16,11 +16,13 @@ import re
 import shutil
 import stat
 import sys
+import time
 from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, Callable, IO
 
 LOGGER_NAME = "confluence_tool"
+logger = logging.getLogger(LOGGER_NAME)
 
 # Reconfigure the standard streams defensively so a stray non-ASCII byte in a
 # page title or comment never raises UnicodeEncodeError on a legacy console.
@@ -57,7 +59,7 @@ def setup_logging(log_dir: str = ".", name: str = LOGGER_NAME) -> logging.Logger
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = os.path.join(log_dir, f"{name}_{timestamp}.log")
 
-    fh = logging.FileHandler(log_file, encoding="utf-8")
+    fh = logging.FileHandler(log_file, encoding="utf-8", errors="backslashreplace")
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(logging.Formatter(
         "%(asctime)s [%(levelname)-8s] %(name)s: %(message)s",
@@ -79,8 +81,19 @@ def setup_logging(log_dir: str = ".", name: str = LOGGER_NAME) -> logging.Logger
 # ----------------------------------------------------------------------
 
 def sanitize_filename(name: str) -> str:
-    """Strip characters illegal in Windows/Linux filenames."""
-    return re.sub(r'[\\/:*?"<>|]', "_", name)
+    """Turn a name into one that Windows, macOS and Linux can store.
+
+    Windows also refuses control characters, such as a tab, and drops dots and
+    spaces at the end. Linux can't store half an emoji (an unpaired surrogate).
+    Long names are cut: Linux allows 255 bytes, about 125 Cyrillic letters, and
+    Windows by default 260 characters for the whole path.
+    """
+    name = re.sub(r'[\x00-\x1f\ud800-\udfff\\/:*?"<>|]', "_", name)
+    stem, ext = os.path.splitext(name)
+    if len(ext) > 10:  # a dot in the middle of a sentence, not an extension
+        stem, ext = name, ""
+    stem = stem.encode(errors="ignore")[:100].decode(errors="ignore")
+    return f"{stem}{ext}".rstrip(". ")
 
 
 def utc_now_iso() -> str:
@@ -108,16 +121,95 @@ def format_size(num_bytes: int) -> str:
 # ----------------------------------------------------------------------
 
 def load_json(path: str) -> Any:
-    """Read and parse a JSON file (UTF-8)."""
+    """Read and parse a JSON file (UTF-8).
+
+    A file that a version before 1.0.3 damaged is repaired in memory, with a
+    warning. The file itself stays as it is.
+    """
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        text = f.read()
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        try:
+            data = json.loads(_rejoin_strings(text))
+        except ValueError:
+            raise exc from None
+    logger.warning(
+        "%s has broken lines inside texts, an error of versions before 1.0.3. They were "
+        "repaired while reading; the file itself is unchanged.", path,
+    )
+    return data
+
+
+_ESCAPED_CHAR_RE = re.compile(r"\\.")
+
+
+def _rejoin_strings(text: str) -> str:
+    """Undo the line breaks that versions before 1.0.3 put inside JSON strings.
+
+    They wrote a line break and two spaces in place of U+2028, U+2029 or U+0085.
+    json.dumps never breaks a line inside a string, so the breaks to undo are the
+    ones with an odd number of unescaped quotes before them. This has to happen
+    before the JSON is decoded: afterwards nothing tells such a break from a genuine
+    one that is followed by two spaces. Which of the three characters it was is
+    lost; all of them come back as U+2028.
+    """
+    lines = text.split("\n")
+    joined = [lines[0]]
+    in_string = False
+    for previous, line in zip(lines, lines[1:]):
+        if _ESCAPED_CHAR_RE.sub("", previous).count('"') % 2:
+            in_string = not in_string
+        damaged = in_string and line.startswith("  ")
+        joined.append(f"\u2028{line[2:]}" if damaged else f"\n{line}")
+    return "".join(joined)
+
+
+def _dump_json(data: Any) -> str:
+    """Return data as indented JSON that a UTF-8 file can hold.
+
+    Half an emoji (an unpaired surrogate) has no UTF-8 form. As an escape sequence it
+    can be stored, and it comes back exactly as it was.
+    """
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(data, indent=2)
+    return text
 
 
 def save_json(data: Any, path: str) -> None:
-    """Write data to a JSON file with pretty formatting (creates dirs)."""
+    """Write data to a JSON file with pretty formatting (creates dirs).
+
+    The file is replaced in one step: a crash or a full disk leaves the old
+    version behind, never half of the new one.
+    """
+    text = _dump_json(data)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    _replace_file(tmp_path, path)
+
+
+def _replace_file(src: str, dst: str, attempts: int = 20) -> None:
+    """Move src over dst, waiting while another program holds dst open.
+
+    On Windows a virus scanner or a sync client can lock a file for a moment
+    after each write, and the restore rewrites its state file for every item.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts:
+                raise
+            time.sleep(0.1)
 
 
 class StreamingJsonArray:
@@ -149,11 +241,12 @@ class StreamingJsonArray:
     def append(self, item: Any) -> None:
         """Serialize and write one item, preserving valid JSON array syntax."""
         assert self._f is not None, "StreamingJsonArray used outside context"
+        text = _dump_json(item)
         self._f.write("\n" if self._first else ",\n")
         self._first = False
-        text = json.dumps(item, ensure_ascii=False, indent=2)
-        # Indent each line by two spaces so the array stays human-readable.
-        self._f.write("\n".join("  " + line for line in text.splitlines()))
+        # Indent each line by two spaces so the array stays human-readable. Not with
+        # splitlines(): it also breaks at U+2028, U+2029 and U+0085 inside a string.
+        self._f.write("\n".join("  " + line for line in text.split("\n")))
         self.count += 1
 
     def __exit__(
@@ -252,6 +345,7 @@ def storage_to_text(storage: str, limit: int = 200) -> str:
 
 try:
     from rich.console import Console
+    from rich.text import Text
 
     _CON: "Console | None" = Console()
     _ERR: "Console | None" = Console(stderr=True)
@@ -262,10 +356,20 @@ except ImportError:  # pragma: no cover - depends on environment
     _HAVE_RICH = _RICH_UNICODE = False
 
 
+def _print_tagged(con: "Console", tag: str, style: str, msg: str) -> None:
+    """Print a message behind a colored tag.
+
+    As a Text and not as markup, because messages hold paths and error texts: rich
+    would leave out the "[prod]" in one and raise an error at a "[/wiki]". Without
+    soft_wrap it would also cut a long path in two.
+    """
+    con.print(Text.assemble((tag, style), " ", con.highlighter(msg)), soft_wrap=True)
+
+
 def section(title: str) -> None:
     """Print a section header (ASCII rule, never Unicode box-drawing)."""
     if _RICH_UNICODE and _CON is not None:
-        _CON.rule(f"[steel_blue]{title}[/]", style="grey50")
+        _CON.rule(Text(title, style="steel_blue"), style="grey50")
     else:
         print(f"\n=== {title} ===")
 
@@ -273,7 +377,7 @@ def section(title: str) -> None:
 def info(msg: str) -> None:
     """Print an informational line."""
     if _HAVE_RICH and _CON is not None:
-        _CON.print(f"[grey62][INFO][/] {msg}")
+        _print_tagged(_CON, "[INFO]", "grey62", msg)
     else:
         print(f"[INFO] {msg}")
 
@@ -281,7 +385,7 @@ def info(msg: str) -> None:
 def ok(msg: str) -> None:
     """Print a success line."""
     if _HAVE_RICH and _CON is not None:
-        _CON.print(f"[sea_green3][OK][/] {msg}")
+        _print_tagged(_CON, "[OK]", "sea_green3", msg)
     else:
         print(f"[OK] {msg}")
 
@@ -289,7 +393,7 @@ def ok(msg: str) -> None:
 def warn(msg: str) -> None:
     """Print a warning to stdout (a warning is not a failure)."""
     if _HAVE_RICH and _CON is not None:
-        _CON.print(f"[gold3][WARN][/] {msg}")
+        _print_tagged(_CON, "[WARN]", "gold3", msg)
     else:
         print(f"[WARN] {msg}")
 
@@ -297,7 +401,7 @@ def warn(msg: str) -> None:
 def error(msg: str) -> None:
     """Print an error to stderr."""
     if _HAVE_RICH and _ERR is not None:
-        _ERR.print(f"[indian_red][ERROR][/] {msg}")
+        _print_tagged(_ERR, "[ERROR]", "indian_red", msg)
     else:
         print(f"[ERROR] {msg}", file=sys.stderr)
 

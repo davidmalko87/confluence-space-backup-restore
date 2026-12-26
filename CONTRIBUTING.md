@@ -1,5 +1,22 @@
 # Contributing
 
+## Checks
+
+CI runs these on Python 3.10 to 3.15 on Linux, and the tests also on Windows:
+
+```bash
+pip install -e ".[dev,ui]"
+ruff check .
+pytest -q
+python main.py --help
+```
+
+The lint rules are named in `pyproject.toml` (`[tool.ruff.lint]`), so every version of
+ruff checks the same ones. The tests need no network and no account: they run whole
+backups and restores against `tests/fake_confluence.py`.
+
+---
+
 ## Versioning
 
 This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`):
@@ -20,7 +37,13 @@ This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH
    also appears in the interactive menu header and every backup `manifest.json`
    (`tool_version` field).
 
-2. **Add an entry to `CHANGELOG.md`** at the top of the file:
+2. **Update the `# Version:` and `# Date:` lines** in the headers of the modules. A
+   test names the ones that are behind:
+   ```bash
+   sed -i 's/^# Version: .*/# Version: 1.0.1/' main.py confluence_tool/*.py tests/*.py
+   ```
+
+3. **Add an entry to `CHANGELOG.md`** at the top of the file:
    ```markdown
    ## [1.0.1] - YYYY-MM-DD
 
@@ -28,7 +51,7 @@ This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH
    - Short description of the change.
    ```
 
-Both files must be updated together in the same commit as the change that
+All of them must be updated together in the same commit as the change that
 warrants the bump.
 
 ---
@@ -47,10 +70,11 @@ are no API tokens or repository secrets. The `Publish to PyPI` workflow
 
 1. Bump the version and update docs:
    - `confluence_tool/__init__.py` — update `__version__`
+   - the headers of the modules — see [How to bump the version](#how-to-bump-the-version)
    - `CHANGELOG.md` — add a new entry at the top
 2. Commit and push to `main`:
    ```bash
-   git add confluence_tool/__init__.py CHANGELOG.md
+   git add main.py confluence_tool tests CHANGELOG.md
    git commit -m "Bump version to X.Y.Z"
    git push
    ```

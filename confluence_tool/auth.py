@@ -1,7 +1,7 @@
 # auth.py — Build an authenticated requests.Session for the Confluence API
 # Author: David Malko
-# Date: 2026-05-27
-# Version: 1.0.0
+# Date: 2026-12-25
+# Version: 1.0.3
 
 """Session builder supporting API-token (Basic auth) with a cookie fallback.
 

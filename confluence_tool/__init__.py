@@ -1,5 +1,5 @@
 # confluence_tool — Confluence Cloud per-space Backup & Restore Tool
 # Author: David Malko
-# Version: 1.0.0
+# Version: 1.0.3
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"

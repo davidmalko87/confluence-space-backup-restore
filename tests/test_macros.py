@@ -1,5 +1,10 @@
 # Tests for confluence_tool.macros — the two-pass ID remap
+import json
+
+import pytest
+
 from confluence_tool.macros import (
+    PageMove,
     body_has_content_ids,
     remap_adf,
     remap_body,
@@ -38,6 +43,50 @@ def test_remap_storage_no_ids_is_noop():
     body = "<p>plain</p>"
     new, unmapped = remap_storage(body, {"1": "2"})
     assert new == body and unmapped == set()
+
+
+# From https://old.atlassian.net, space SRC, to https://new.atlassian.net, space DST.
+MOVE = PageMove("old", "SRC", {"100", "200"}, "https://new.atlassian.net", "DST")
+
+
+@pytest.mark.parametrize("address, expected", [
+    ("https://old.atlassian.net/wiki/spaces/SRC/pages/100",
+     "https://new.atlassian.net/wiki/spaces/DST/pages/999"),
+    ("https://old.atlassian.net/wiki/spaces/SRC/pages/100/A+title?focusedCommentId=7#part",
+     "https://new.atlassian.net/wiki/spaces/DST/pages/999/A+title?focusedCommentId=7#part"),
+    ("/wiki/spaces/src/pages/100/x", "/wiki/spaces/DST/pages/999/x"),
+    ("https://old.atlassian.net/wiki/pages/viewpage.action?pageId=100",
+     "https://new.atlassian.net/wiki/pages/viewpage.action?pageId=999"),
+    ("/wiki/pages/viewpage.action?src=mail&amp;pageId=100&amp;a=1",
+     "/wiki/pages/viewpage.action?src=mail&amp;pageId=999&amp;a=1"),
+    # Another site or space, a page that isn't in the backup, no page at all:
+    ("https://other.atlassian.net/wiki/spaces/SRC/pages/100", None),
+    ("https://old.atlassian.net/wiki/spaces/OPS/pages/100", None),
+    ("https://old.atlassian.net/wiki/spaces/SRC/pages/1000", None),
+    ("https://old.atlassian.net/wiki/pages/viewpage.action?pageId=300", None),
+    ("https://old.atlassian.net/wiki/spaces/SRC/overview", None),
+    ("https://example.com/?u=/wiki/spaces/SRC/pages/100", None),
+])
+def test_links_by_address_follow_the_pages(address, expected):
+    """Only the target of a link changes, never the text."""
+    storage = f'<p>{address} <a href="{address}" data-card-appearance="inline">{address}</a></p>'
+    new, unmapped = remap_body(storage, "storage", {"100": "999"}, None, MOVE)
+    assert new == storage.replace(f'href="{address}"', f'href="{expected or address}"')
+    adf = json.dumps({"content": [
+        {"type": "inlineCard", "attrs": {"url": address}},
+        {"type": "text", "text": address, "marks": [{"type": "link", "attrs": {"href": address}}]},
+    ]})
+    card, text = json.loads(remap_body(adf, "atlas_doc_format", {"100": "999"}, None, MOVE)[0])["content"]
+    assert card["attrs"]["url"] == text["marks"][0]["attrs"]["href"] == (expected or address)
+    assert text["text"] == address
+    assert unmapped == set()
+
+
+@pytest.mark.parametrize("rep", ["storage", "atlas_doc_format"])
+def test_address_of_a_page_that_is_not_restored_yet_is_reported(rep):
+    address = "https://old.atlassian.net/wiki/spaces/SRC/pages/200"
+    body = f'<a href="{address}">x</a>' if rep == "storage" else json.dumps({"url": address})
+    assert remap_body(body, rep, {"100": "999"}, None, MOVE) == (body, {"200"})
 
 
 def test_scan_id_macros():
